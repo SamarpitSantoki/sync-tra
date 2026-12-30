@@ -15,8 +15,8 @@ export const MAX_ATTEMPTS = 10;
 const later = (from: Date, ms: number) => new Date(from.getTime() + ms);
 
 /**
- * Adds fields to the record's outbox row. Later edits join a window that is already
- * open. A new edit also gives failed fields another try, since it may be the fix.
+ * Adds fields to the record's outbox row. Later edits join a row that is already
+ * waiting. A new edit also gives failed fields another try, since it may be the fix.
  */
 export async function markPending(
   tx: Client,
@@ -25,7 +25,6 @@ export async function markPending(
   record: { recordId: string; recordType: RecordType },
   fields: string[],
 ): Promise<void> {
-  const { waitMs, jitterMs } = config.sendWindow[side];
   await tx.query(
     `INSERT INTO outbox AS o (record_id, side, record_type, fields, due_at)
      VALUES ($1, $2, $3, $4, $5)
@@ -37,7 +36,7 @@ export async function markPending(
                      THEN o.due_at ELSE excluded.due_at END,
        attempts = 0`,
     [record.recordId, side, record.recordType, fields,
-      later(config.now(), waitMs + Math.random() * jitterMs)],
+      later(config.now(), config.sendWaitMs[side])],
   );
 }
 

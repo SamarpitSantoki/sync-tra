@@ -118,13 +118,19 @@ export class SyncEngine {
 
   /**
    * An event only has the changed fields. For a record we have never seen, read the
-   * rest from its source. Done before the transaction, so no lock waits on a request.
+   * rest from Salesforce. Done before the transaction, so no lock waits on a request.
+   *
+   * Records always start in Salesforce, which gives them their ID. If the portal knows
+   * one that we do not, the Salesforce event is late or missing, so this fails and the
+   * queue tries again. If it never arrives, the event ends up on the review list.
    */
   private async completeNewRecord(event: ChangeEvent): Promise<Values> {
-    if (REQUIRED[event.recordType].every((field) => event.changes[field] != null)) return event.changes;
+    const isComplete = REQUIRED[event.recordType].every((field) => event.changes[field] != null);
+    if (isComplete && event.source === "salesforce") return event.changes;
     const known = await this.pool.query("SELECT 1 FROM sync_record WHERE record_id = $1", [event.recordId]);
     if (known.rowCount) return event.changes;
 
+    if (event.source === "portal") throw new Error(`${event.recordId} has not arrived from Salesforce yet`);
     const full = await this.connectors[event.source].getRecord(event.recordType, event.recordId);
     if (!full) throw new Error(`${event.recordId} was not found in ${event.source}`);
     return { ...cleanValues(event.recordType, full), ...event.changes };

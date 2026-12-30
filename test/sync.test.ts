@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { defaultSendWindow, type SyncConfig } from "../src/config.js";
+import type { SyncConfig } from "../src/config.js";
 import type { Pool } from "../src/db.js";
 import { RecordBusyError, SyncEngine, type ProcessResult } from "../src/engine.js";
 import { parseEvent } from "../src/events.js";
@@ -32,7 +32,7 @@ beforeEach(async () => {
   const config: SyncConfig = {
     syncUsers: { salesforce: SYNC_USER, portal: SYNC_USER },
     customerStatuses: new Set(["active", "paused"]),
-    sendWindow: defaultSendWindow,
+    sendWaitMs: { salesforce: 0, portal: 0 },
     now,
     alert: (message) => void alerts.push(message),
   };
@@ -121,7 +121,23 @@ describe("sync", () => {
     expect(valuesOn("portal")).toEqual({ ...base, city: "Noida" });
   });
 
-  it("merges edits to one record into a single write", async () => {
+  it("never creates a record in Salesforce, but accepts the portal edit once the record arrives", async () => {
+    stubs.salesforce.edit("contact", CONTACT, base);
+    const [created] = stubs.salesforce.outgoing.splice(0);
+    wait(1);
+    stubs.portal.edit("contact", CONTACT, { ...base, city: "Noida" });
+    const [edited] = stubs.portal.outgoing.splice(0);
+    await expect(processPayload("portal", edited)).rejects.toThrow("has not arrived from Salesforce");
+    await settle();
+    expect(stubs.salesforce.requests).toEqual([]);
+
+    await processPayload("salesforce", created);
+    await processPayload("portal", edited);
+    await settle();
+    expect(SIDES.map((s) => valuesOn(s).city)).toEqual(["Noida", "Noida"]);
+  });
+
+  it("merges edits to one record that are waiting to be sent", async () => {
     await createContact();
     stubs.portal.edit("contact", CONTACT, { city: "Noida" });
     await receive("portal");

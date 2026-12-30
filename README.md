@@ -23,8 +23,8 @@ curl -X POST localhost:4001/edit/contact/c1 -H 'content-type: application/json' 
 curl localhost:4002/records/contact/c1
 ```
 
-The portal stub is on 4002 and takes the same requests. Changes to Salesforce wait about
-15 seconds so edits can be sent together. To simulate an outage, POST `{"down":true}`
+The portal stub is on 4002 and takes the same requests. Create records in Salesforce
+first, because that is where IDs come from. To simulate an outage, POST `{"down":true}`
 to `/down` on a stub.
 
 ```sh
@@ -44,7 +44,7 @@ docker compose exec worker npm run review retry 12       # after fixing the caus
 docker compose exec worker npm run review dismiss 12
 ```
 
-To allow a new status, add it to `CUSTOMER_STATUSES`, restart the workers, then retry.
+The five customer statuses are examples. To change them, edit `CUSTOMER_STATUSES`, restart the workers, then retry.
 A retried event keeps its original edit time, so it never replaces a newer edit.
 
 ## Webhooks
@@ -66,6 +66,9 @@ Secrets are comma separated, so a new one can be added before the old one is rem
   they come back. Removing that check lets old values undo newer edits.
 - If we wrote to a side around the time of an edit there, we send the winner to both sides,
   because our write may have landed on top of the edit.
+- Edits are sent right away. While one request runs, new edits collect for the next one,
+  so batches grow with load. `SALESFORCE_SEND_WAIT_MS` adds a wait if quota gets tight.
+- A portal event for a record Salesforce never sent us is retried, then goes to review.
 - Redis only saves work. Everything stays correct without it.
 - Connectors must time out well within 60 seconds, when a record's lock expires.
 - Give workers up to 60 seconds to stop. Killing one early delays its events by a minute.

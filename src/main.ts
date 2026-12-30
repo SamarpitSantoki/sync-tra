@@ -1,5 +1,5 @@
 import { SQSClient } from "@aws-sdk/client-sqs";
-import { defaultSendWindow, type SyncConfig } from "./config.js";
+import type { SyncConfig } from "./config.js";
 import type { Connector } from "./connector.js";
 import { createPool } from "./db.js";
 import { SyncEngine } from "./engine.js";
@@ -38,7 +38,7 @@ if (s.ROLE !== "receiver") {
   const config: SyncConfig = {
     syncUsers: { salesforce: s.SALESFORCE_SYNC_USER, portal: s.PORTAL_SYNC_USER },
     customerStatuses: new Set(s.CUSTOMER_STATUSES),
-    sendWindow: defaultSendWindow,
+    sendWaitMs: { salesforce: s.SALESFORCE_SEND_WAIT_MS, portal: 0 },
     now: () => new Date(),
     // One JSON line per alert, for the log-based alarm to match on.
     alert: (message, details) => console.error(JSON.stringify({ alert: message, ...details })),

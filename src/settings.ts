@@ -17,6 +17,8 @@ const schema = z.object({
   SALESFORCE_SYNC_USER: z.string().toLowerCase(),
   PORTAL_SYNC_USER: z.string().toLowerCase(),
   CUSTOMER_STATUSES: list,
+  /** Raise to 1000 or 2000 only if we get close to the daily Salesforce quota. */
+  SALESFORCE_SEND_WAIT_MS: z.coerce.number().int().nonnegative().default(0),
   /** Workers per queue. Each one handles up to 10 events at a time. */
   POLLERS_PER_QUEUE: z.coerce.number().int().positive().default(2),
   /** Silence only matters while people work, Monday to Friday. */

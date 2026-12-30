@@ -64,7 +64,7 @@ beforeEach(async () => {
   config = {
     syncUsers: { salesforce: SYNC_USER, portal: SYNC_USER },
     customerStatuses: new Set(["active", "paused"]),
-    sendWindow: { salesforce: { waitMs: 0, jitterMs: 0 }, portal: { waitMs: 0, jitterMs: 0 } },
+    sendWaitMs: { salesforce: 0, portal: 0 },
     now,
     alert: (message) => void alerts.push(message),
   };

@@ -15,6 +15,7 @@ import type { SeenCache } from "./seen-cache.js";
  * to nobody and hide it for a minute, so this is also how long a shutdown can take.
  */
 const LONG_POLL_SECONDS = 5;
+const OUTBOX_CHECK_MS = 200;
 const BUSY_TRIES = 40;
 const MAX_RETRY_SECONDS = 15 * 60;
 
@@ -47,7 +48,7 @@ export class Worker {
         this.loop(`${side} queue`, () => this.readQueue(side));
       }
       this.loop(`${side} writer`, async () => {
-        if (!(await this.o.writers[side].sendBatch())) await this.pause(1_000);
+        if (!(await this.o.writers[side].sendBatch())) await this.pause(OUTBOX_CHECK_MS);
       });
       this.loop(`${side} dead letters`, () => this.readDeadLetters(side));
     }

@@ -5,13 +5,11 @@ export interface SyncConfig {
   syncUsers: Record<Side, string>;
   /** Statuses both sides know. Anything else is held, never guessed. */
   customerStatuses: ReadonlySet<string>;
-  /** How long edits collect before they are sent. */
-  sendWindow: Record<Side, { waitMs: number; jitterMs: number }>;
+  /**
+   * Extra time for edits to collect before they are sent, normally zero. Edits that
+   * arrive while a request is running still go out together in the next one.
+   */
+  sendWaitMs: Record<Side, number>;
   now: () => Date;
   alert: (message: string, details: Record<string, unknown>) => void;
 }
-
-export const defaultSendWindow: SyncConfig["sendWindow"] = {
-  salesforce: { waitMs: 12_000, jitterMs: 3_000 },
-  portal: { waitMs: 2_000, jitterMs: 0 },
-};
