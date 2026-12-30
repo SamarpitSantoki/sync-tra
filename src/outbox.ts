@@ -1,14 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { requestCatchUp } from "./comparison.js";
+import { startCatchUp } from "./comparison.js";
 import type { SyncConfig } from "./config.js";
-import { OutageError, type Connector, type RecordWrite, type WriteResult } from "./connector.js";
+import { OutageError, RateLimitedError, type Connector, type RecordWrite, type WriteResult } from "./connector.js";
 import { inTransaction, type Client, type Pool } from "./db.js";
 import type { RecordType, Side, Value, Values } from "./fields.js";
 
 const BATCH_SIZE = 200;
 /** Connectors must time out well before this, or a slow request could land after a newer one. */
 const LOCK_MS = 60_000;
-const OUTAGE_RETRY_MS = 30_000;
+const OUTAGE_CHECK_MS = 30_000;
+/** Send anyway if a catch-up takes longer than this. */
+const MAX_CATCH_UP_MS = 15 * 60_000;
+const TOO_FAST_WAIT_MS = 2_000;
 const FIRST_RETRY_MS = 30_000;
 const MAX_RETRY_MS = 3_600_000;
 export const MAX_ATTEMPTS = 10;
@@ -27,17 +30,19 @@ export async function markPending(
   fields: string[],
 ): Promise<void> {
   await tx.query(
-    `INSERT INTO outbox AS o (record_id, side, record_type, fields, due_at)
-     VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO outbox AS o (record_id, side, record_type, fields, due_at, waiting_since)
+     VALUES ($1, $2, $3, $4, $5, $6)
      ON CONFLICT (record_id, side) DO UPDATE SET
        fields = ARRAY(SELECT DISTINCT unnest(
          o.fields || excluded.fields || ARRAY(SELECT jsonb_object_keys(o.failed)))),
        failed = '{}',
+       waiting_since = CASE WHEN cardinality(o.fields || o.sending) > 0
+                            THEN o.waiting_since ELSE excluded.waiting_since END,
        due_at = CASE WHEN cardinality(o.fields) > 0 AND o.attempts = 0
                      THEN o.due_at ELSE excluded.due_at END,
        attempts = 0`,
     [record.recordId, side, record.recordType, fields,
-      later(config.now(), config.sendWaitMs[side])],
+      later(config.now(), config.sendWaitMs[side]), config.now()],
   );
 }
 
@@ -49,10 +54,6 @@ interface Claim {
 
 /** Sends one side's outbox. Several can run at the same time. */
 export class OutboxWriter {
-  /** Set while the other system is down, so a backlog does not hammer it. */
-  private downUntil: number | null = null;
-  private downSince: Date | null = null;
-
   constructor(
     private readonly pool: Pool,
     private readonly connector: Connector,
@@ -61,7 +62,7 @@ export class OutboxWriter {
 
   /** Sends one batch and returns how many records were in it. Zero means nothing is due. */
   async sendBatch(): Promise<number> {
-    if (this.downUntil !== null && this.config.now().getTime() < this.downUntil) return 0;
+    if (await this.isPaused()) return 0;
     const claim = await this.claim();
     if (!claim) return 0;
 
@@ -72,17 +73,51 @@ export class OutboxWriter {
       await this.requestFailed(claim, error as Error);
       return claim.writes.length;
     }
-    if (this.downUntil !== null) {
-      this.downUntil = null;
-      // Webhooks may have been lost too while the system was down.
-      await requestCatchUp(this.pool, this.downSince!, this.config.now(), `${this.connector.side} was down`);
-      this.config.alert("System is back, sending waiting changes", { side: this.connector.side });
-    }
     await this.settle(claim, results);
     return claim.writes.length;
   }
 
-  /** Takes due records and saves the values we are about to send. */
+  /**
+   * After an outage nothing is sent until the system answers again and a catch-up has read
+   * what changed there. Otherwise a waiting change could replace a newer edit we missed.
+   */
+  private async isPaused(): Promise<boolean> {
+    const { pool, connector: { side }, config } = this;
+    const now = config.now();
+    const { rows } = await pool.query<{ down_since: Date; back_at: Date | null; caught_up: boolean }>(
+      `SELECT down_since, back_at, back_at IS NOT NULL AND (r.id IS NULL OR r.finished_at IS NOT NULL) AS caught_up
+       FROM side_outage o LEFT JOIN comparison_run r ON r.id = o.catch_up_id WHERE side = $1`, [side]);
+    const outage = rows[0];
+    if (!outage) return false;
+
+    if (outage.back_at) {
+      const tookTooLong = now.getTime() - outage.back_at.getTime() > MAX_CATCH_UP_MS;
+      if (!outage.caught_up && !tookTooLong) return true;
+      const { rowCount } = await pool.query("DELETE FROM side_outage WHERE side = $1 AND back_at IS NOT NULL", [side]);
+      if (rowCount) {
+        await this.connector.startSlowly?.();
+        config.alert("System is back, sending waiting changes", { side, caughtUp: outage.caught_up });
+      }
+      return false;
+    }
+
+    // One worker checks, with one small request.
+    const { rowCount } = await pool.query(
+      "UPDATE side_outage SET next_check_at = $2 WHERE side = $1 AND next_check_at <= $3 AND back_at IS NULL",
+      [side, later(now, config.outageCheckMs ?? OUTAGE_CHECK_MS), now]);
+    if (!rowCount) return true;
+    try {
+      await this.connector.listRecords("customer", { after: "", limit: 1 });
+    } catch (error) {
+      if (error instanceof OutageError) return true;
+      throw error;
+    }
+    const catchUpId = await startCatchUp(pool, outage.down_since, now, `${side} was down`);
+    await pool.query("UPDATE side_outage SET back_at = $2, catch_up_id = $3 WHERE side = $1", [side, now, catchUpId]);
+    return true;
+  }
+
+  /** Takes due records, customers before contacts, and saves the values we are about to send. */
   private claim(): Promise<Claim | null> {
     const now = this.config.now();
     const side = this.connector.side;
@@ -91,8 +126,8 @@ export class OutboxWriter {
                      AND cardinality(fields || sending) > 0`;
       const { rows } = await tx.query<{ record_id: string; record_type: RecordType; fields: string[] }>(
         `SELECT record_id, record_type, fields || sending AS fields FROM outbox
-         WHERE ${ready} AND record_type = (SELECT record_type FROM outbox WHERE ${ready} ORDER BY due_at LIMIT 1)
-         ORDER BY due_at LIMIT ${BATCH_SIZE} FOR UPDATE SKIP LOCKED`,
+         WHERE ${ready} AND record_type = (SELECT record_type FROM outbox WHERE ${ready} ORDER BY record_type DESC LIMIT 1)
+         ORDER BY due_at LIMIT ${this.config.batchSize?.[side] ?? BATCH_SIZE} FOR UPDATE SKIP LOCKED`,
         [side, now],
       );
       if (!rows.length) return null;
@@ -129,16 +164,20 @@ export class OutboxWriter {
   /** The request itself failed, so we do not know which records were saved. */
   private async requestFailed(claim: Claim, error: Error): Promise<void> {
     if (error instanceof OutageError) {
-      if (this.downUntil === null) {
-        this.downSince = this.config.now();
-        this.config.alert("System is down, changes are waiting", { side: this.connector.side });
+      const { side } = this.connector;
+      const now = this.config.now();
+      const isTooFast = error instanceof RateLimitedError;
+      if (!isTooFast) {
+        const { rowCount } = await this.pool.query(
+          "INSERT INTO side_outage (side, down_since, next_check_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+          [side, now, later(now, this.config.outageCheckMs ?? OUTAGE_CHECK_MS)]);
+        if (rowCount) this.config.alert("System is down, changes are waiting", { side });
       }
-      this.downUntil = this.config.now().getTime() + OUTAGE_RETRY_MS;
       await this.pool.query(
         `UPDATE outbox SET fields = ARRAY(SELECT DISTINCT unnest(fields || sending)), sending = '{}',
            claim_id = NULL, locked_until = NULL, last_error = $2, due_at = $3
          WHERE claim_id = $1`,
-        [claim.id, error.message, later(this.config.now(), OUTAGE_RETRY_MS)],
+        [claim.id, error.message, later(now, isTooFast ? TOO_FAST_WAIT_MS : 0)],
       );
       return;
     }

@@ -3,9 +3,10 @@ import type { Comparison } from "./comparison.js";
 import type { SyncConfig } from "./config.js";
 import { OutageError } from "./connector.js";
 import { isDatabaseDown, type Pool } from "./db.js";
-import { RecordBusyError, type SyncEngine } from "./engine.js";
+import { processWhenFree, type SyncEngine } from "./engine.js";
 import type { Side } from "./fields.js";
 import { checkSilence, type BusinessHours } from "./health.js";
+import { checkWaiting, cleanUp } from "./housekeeping.js";
 import type { OutboxWriter } from "./outbox.js";
 import { parseQueuedEvent, type Queue, type QueueMessage } from "./queue.js";
 import { addFailedEvent } from "./review.js";
@@ -17,7 +18,6 @@ import type { SeenCache } from "./seen-cache.js";
  */
 const LONG_POLL_SECONDS = 5;
 const OUTBOX_CHECK_MS = 200;
-const BUSY_TRIES = 40;
 const MAX_RETRY_SECONDS = 15 * 60;
 
 export interface WorkerOptions {
@@ -37,7 +37,7 @@ export interface WorkerOptions {
   comparisonCheckMs?: number;
 }
 
-/** Runs the background loops: reading queues, sending the outbox, dead letters and the silence check. */
+/** Runs the background loops: reading queues, sending the outbox, dead letters, comparisons and upkeep. */
 export class Worker {
   private readonly stopping = new AbortController();
   private loops: Promise<void>[] = [];
@@ -57,9 +57,14 @@ export class Worker {
     }
     this.loop("comparison", async () => {
       await this.o.comparison.scheduleNightly();
-      if (!(await this.o.comparison.runNext())) await this.pause(this.o.comparisonCheckMs ?? 10_000);
+      if (!(await this.o.comparison.runNext())) await this.pause(this.o.comparisonCheckMs ?? 2_000);
     });
-    this.loop("silence check", async () => {
+    this.loop("cleanup", async () => {
+      await cleanUp(this.o.pool, this.o.config.now(), () => this.stopped);
+      await this.pause(60 * 60_000);
+    });
+    this.loop("alerts", async () => {
+      await checkWaiting(this.o.pool, this.o.config);
       await checkSilence(this.o.pool, this.o.config, this.o.businessHours);
       await this.pause(60_000);
     });
@@ -126,7 +131,7 @@ export class Worker {
     try {
       const event = parseQueuedEvent(message.body);
       if (!(await this.o.seen.has(event))) {
-        await this.processWhenFree(event);
+        await processWhenFree(this.o.engine, event);
         await this.o.seen.add(event);
       }
     } catch (error) {
@@ -145,19 +150,6 @@ export class Worker {
       return;
     }
     await queue.remove(message);
-  }
-
-  /** Locks last milliseconds, so waiting here is cheaper than another trip through SQS. */
-  private async processWhenFree(event: ReturnType<typeof parseQueuedEvent>): Promise<void> {
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await this.o.engine.process(event);
-        return;
-      } catch (error) {
-        if (!(error instanceof RecordBusyError) || attempt >= BUSY_TRIES) throw error;
-        await sleep(20 + Math.random() * 80);
-      }
-    }
   }
 
   private async readDeadLetters(side: Side): Promise<void> {

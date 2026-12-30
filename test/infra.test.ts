@@ -50,7 +50,7 @@ afterAll(async () => {
   await pool.end();
 });
 beforeEach(async () => {
-  await pool.query("TRUNCATE sync_record, inbound_event, change_log, outbox, sent_write, review_item, side_health, comparison_run, comparison_difference");
+  await pool.query("TRUNCATE sync_record, inbound_event, change_log, outbox, sent_write, review_item, side_health, comparison_run, comparison_difference, side_outage");
   const name = `test-${randomUUID()}`;
   const open = async (side: Side) => {
     await createQueueWithDeadLetters(sqs, `${name}-${side}`);
@@ -81,9 +81,10 @@ afterEach(async () => {
 });
 
 function startWorker(database = pool): void {
+  const engine = new SyncEngine(database, stubs, config);
   worker = new Worker({
     pool: database,
-    engine: new SyncEngine(database, stubs, config),
+    engine,
     seen: new SeenCache(redis),
     queues,
     deadLetters,
@@ -93,7 +94,7 @@ function startWorker(database = pool): void {
     },
     config,
     comparison: new Comparison({
-      pool: database, connectors: stubs, queues, config, nightlyRepair: false, nightlyHour: 2, timeZone: "UTC",
+      pool: database, connectors: stubs, engine, queues, config, nightlyRepair: false, nightlyHour: 2, timeZone: "UTC",
     }),
     comparisonCheckMs: 200,
     businessHours,
@@ -268,7 +269,6 @@ describe("worker", () => {
       await deliver("salesforce");
       await post("salesforce", payloads);
       await eventually(() => stubs.portal.records.has("c1")).toBe(true);
-      await new RateLimiter(redis, "none").take();
     } finally {
       await worker!.stop();
       redis.destroy();
@@ -278,16 +278,26 @@ describe("worker", () => {
   });
 });
 
-it("shares one request limit between workers", async () => {
-  await redis.ping();
-  const name = `test-${randomUUID()}`;
-  const limiters = [new RateLimiter(redis, name), new RateLimiter(redis, name)];
-  const times = (await Promise.all(Array.from({ length: 160 }, async (_, i) => {
-    await limiters[i % 2]!.take();
-    return Date.now();
-  }))).sort((a, b) => a - b);
-  for (const start of times) expect(times.filter((t) => t >= start && t < start + 1000).length).toBeLessThanOrEqual(100);
-  expect(times.at(-1)! - times[0]!).toBeGreaterThan(1_700);
+it.each([[2, 6], [50, 150]])("never exceeds a cap of %i a second, shared by all workers", async (cap, requests) => {
+  const other = createPool(`${postgresUrl}/sync_infra_test`);
+  try {
+    const name = randomUUID();
+    const limiters = [new RateLimiter(pool, name, cap), new RateLimiter(other, name, cap)];
+    const times = (await Promise.all(Array.from({ length: requests }, async (_, i) => {
+      await limiters[i % 2]!.take();
+      return Date.now();
+    }))).sort((a, b) => a - b);
+    for (const start of times) expect(times.filter((t) => t >= start && t < start + 1000).length).toBeLessThanOrEqual(cap);
+    // And it does use the cap it has.
+    expect(times.at(-1)! - times[0]!).toBeLessThan(((requests - 1) / cap) * 1_300);
+
+    await limiters[0]!.slowDown(0.25);
+    const before = Date.now();
+    for (let i = 0; i < 2; i++) await limiters[1]!.take();
+    expect(Date.now() - before).toBeGreaterThan(1_000 / cap);
+  } finally {
+    await other.end();
+  }
 });
 
 it("alerts once when a side goes quiet during business hours", async () => {

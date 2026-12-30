@@ -31,7 +31,7 @@ beforeAll(async () => void (pool = await openTestDatabase("sync_comparison_test"
 afterAll(() => pool.end());
 beforeEach(async () => {
   await pool.query(`TRUNCATE sync_record, inbound_event, change_log, outbox, sent_write, review_item,
-    comparison_run, comparison_difference, receiver_health`);
+    comparison_run, comparison_difference, receiver_health, side_outage`);
   time = Date.parse("2026-11-02T01:00:00Z");
   alerts = [];
   queued = [];
@@ -56,7 +56,7 @@ beforeEach(async () => {
 function comparison(nightlyRepair = true): Comparison {
   const queue = { send: async (events: ChangeEvent[]) => void queued.push(...events) };
   return new Comparison({
-    pool, connectors: stubs, queues: { salesforce: queue, portal: queue }, config,
+    pool, connectors: stubs, engine, queues: { salesforce: queue, portal: queue }, config,
     nightlyRepair, nightlyHour: 2, timeZone: "UTC",
   });
 }
@@ -107,8 +107,8 @@ it("repairs missed edits, new records and deletes, from either side", async () =
   lost("salesforce", "c3", { deleted: true });
   wait(10);
   expect(await nightly()).toEqual([
-    "missed salesforce city event_created", "missed salesforce * event_created",
-    "missed salesforce deleted event_created", "missed portal phone event_created",
+    "missed salesforce city repaired", "missed salesforce * repaired",
+    "missed salesforce deleted repaired", "missed portal phone repaired",
   ]);
   expect(cities()).toEqual(["Noida", "Noida"]);
   expect(stubs.salesforce.records.get("c1")!.values.phone).toBe("+922");
@@ -130,7 +130,7 @@ it("keeps the later edit when both sides changed one field, and says so", async 
   wait(5);
   lost("salesforce", "c1", { city: "Noida" });
   wait(10);
-  expect(await nightly()).toEqual(["conflict salesforce city event_created", "conflict portal city event_created"]);
+  expect(await nightly()).toEqual(["conflict salesforce city repaired", "conflict portal city repaired"]);
   expect(cities()).toEqual(["Noida", "Noida"]);
   expect(alerts).toEqual(["Comparison found records to look at"]);
 });
@@ -168,7 +168,7 @@ it("catches up after the receiver was down, looking only at that period", async 
   wait(60);
   await beat(pool, healthy, now());
   expect((await pool.query("SELECT 1 FROM comparison_run")).rowCount).toBe(1);
-  await pool.query("TRUNCATE comparison_run, comparison_difference");
+  await pool.query("TRUNCATE comparison_run, comparison_difference, side_outage");
   wait(1);
   await expect(beat(pool, async () => { throw new Error("queue is down"); }, now())).rejects.toThrow();
   lost("salesforce", "c1", { city: "Noida" });

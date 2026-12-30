@@ -31,9 +31,14 @@ export interface Connector {
   getRecord(type: RecordType, recordId: string): Promise<Record<string, unknown> | null>;
   /** Creates or updates by recordId, so sending the same write twice is safe. */
   writeBatch(type: RecordType, writes: RecordWrite[]): Promise<WriteResult[]>;
-  /** One page of records, deleted ones included. An empty page means the end. */
+  /** One page of records, deleted ones included. Fewer than `limit` means it was the last. */
   listRecords(type: RecordType, options: ListOptions): Promise<ListedRecord[]>;
+  /** Called when the system comes back after an outage. */
+  startSlowly?(): Promise<void>;
 }
 
 /** The whole system is unreachable. Does not count as a failed attempt. */
 export class OutageError extends Error {}
+
+/** The other side says we are too fast. Does not count as a failed attempt either. */
+export class RateLimitedError extends OutageError {}

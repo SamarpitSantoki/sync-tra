@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import type { SyncConfig } from "./config.js";
 import type { Connector } from "./connector.js";
 import { inTransaction, type Client, type Pool } from "./db.js";
@@ -18,6 +19,7 @@ export type ProcessResult = { duplicate: true } | { duplicate: false; outcomes: 
 /** Another worker holds this record. Put the event back and try again shortly. */
 export class RecordBusyError extends Error {}
 
+const BUSY_TRIES = 40;
 const DAY_MS = 24 * 3_600_000;
 const LOOP_WINDOW_MS = 10 * 60_000;
 const LOOP_LIMIT = 5;
@@ -190,6 +192,19 @@ export class SyncEngine {
         new Date(event.occurredAt.getTime() - LOOP_WINDOW_MS)],
     );
     return rows[0]!.count >= LOOP_LIMIT;
+  }
+}
+
+/** Locks last milliseconds, so waiting here is cheaper than another trip through the queue. */
+export async function processWhenFree(engine: SyncEngine, event: ChangeEvent): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await engine.process(event);
+      return;
+    } catch (error) {
+      if (!(error instanceof RecordBusyError) || attempt >= BUSY_TRIES) throw error;
+      await sleep(20 + Math.random() * 80);
+    }
   }
 }
 

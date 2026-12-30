@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { OutageError, type Connector, type ListOptions, type RecordWrite } from "./connector.js";
+import { OutageError, RateLimitedError, type Connector, type ListOptions, type RecordWrite } from "./connector.js";
 import type { RecordType, Side } from "./fields.js";
 
 /** Must stay well under the outbox lock of 60 seconds. */
@@ -53,6 +53,7 @@ export class HttpConnector implements Connector {
   private async request(path: string, init?: RequestInit): Promise<Response> {
     try {
       const response = await fetch(this.baseUrl + path, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+      if (response.status === 429) throw new RateLimitedError(`${this.side} says we are too fast`);
       if ([502, 503, 504].includes(response.status)) throw new OutageError(`${this.side} answered ${response.status}`);
       return response;
     } catch (error) {

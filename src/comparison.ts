@@ -1,6 +1,7 @@
 import type { SyncConfig } from "./config.js";
 import type { Connector, ListedRecord } from "./connector.js";
 import { inTransaction, isDatabaseDown, type Pool } from "./db.js";
+import { processWhenFree, type SyncEngine } from "./engine.js";
 import type { ChangeEvent } from "./events.js";
 import { cleanValues, type RecordType, type Side, type Value, type Values } from "./fields.js";
 import { localTime } from "./health.js";
@@ -17,6 +18,8 @@ const OVERLAP_MS = 15 * MINUTE_MS;
 /** The nightly job skips very recent edits, since their events may still be on the way. */
 const SETTLE_MS = 5 * MINUTE_MS;
 const RETRY_MS = 5 * MINUTE_MS;
+const CATCH_UP_RETRY_MS = MINUTE_MS;
+const PARALLEL = 10;
 const NIGHTLY_STOP_MS = 4 * 60 * MINUTE_MS;
 const NIGHTLY_START_HOURS = 3;
 const LOCK_KEY = 727002;
@@ -54,6 +57,8 @@ class StoppedError extends Error {}
 export interface ComparisonOptions {
   pool: Pool;
   connectors: Record<Side, Connector>;
+  engine: SyncEngine;
+  /** Only for events that fail, so they get the usual retries. */
   queues: Record<Side, Pick<Queue, "send">>;
   config: SyncConfig;
   /** False until the nightly reports look right. Catch-ups always repair. */
@@ -73,6 +78,16 @@ export async function requestCatchUp(pool: Pool, from: Date, now: Date, reason: 
        WHERE kind = 'catch_up' AND since <= $1 AND started_at IS NULL AND finished_at IS NULL)`,
     [since, reason, now],
   );
+}
+
+/** Like requestCatchUp, but always its own run, so the caller can wait for it. */
+export async function startCatchUp(pool: Pool, from: Date, now: Date, reason: string): Promise<string> {
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO comparison_run (kind, since, repair, reason, requested_at, next_try_at)
+     VALUES ('catch_up', $1, true, $2, $3, $3) RETURNING id`,
+    [new Date(from.getTime() - OVERLAP_MS), reason, now],
+  );
+  return rows[0]!.id;
 }
 
 /** Finds and repairs edits that never reached us, on either side. */
@@ -140,7 +155,7 @@ export class Comparison {
       const giveUp = run.kind === "nightly" && now.getTime() + RETRY_MS > run.requested_at.getTime() + NIGHTLY_STOP_MS;
       await pool.query(
         "UPDATE comparison_run SET error = $2, next_try_at = $3, finished_at = $4 WHERE id = $1",
-        [run.id, message, new Date(now.getTime() + RETRY_MS), giveUp ? now : null],
+        [run.id, message, new Date(now.getTime() + (run.kind === "nightly" ? RETRY_MS : CATCH_UP_RETRY_MS)), giveUp ? now : null],
       );
       if (giveUp || !run.error) {
         config.alert(giveUp ? "Comparison gave up" : "Comparison failed, will try again", { kind: run.kind, error: message });
@@ -166,7 +181,7 @@ export class Comparison {
       const page = await this.o.connectors[side].listRecords(type, {
         after, limit: PAGE_SIZE, modifiedSince: run.since ?? undefined,
       });
-      const last = page.at(-1)?.recordId;
+      const last = page.length < PAGE_SIZE ? undefined : page.at(-1)!.recordId;
       await this.compare(run, side, type, page, startedAt);
       if (run.kind === "nightly") await this.findMissing(run, side, type, page, after, last, startedAt);
       if (last === undefined) return;
@@ -221,7 +236,7 @@ export class Comparison {
   private async explain(side: Side, found: Difference[]): Promise<void> {
     const { pool, config } = this.o;
     const ids = [...new Set(found.map((d) => d.recordId))];
-    const [outbox, sent, held] = await Promise.all([
+    const [outbox, sent, held, seen] = await Promise.all([
       pool.query<{ record_id: string; waiting: string[]; failed: string[] }>(
         `SELECT record_id, fields || sending AS waiting, ARRAY(SELECT jsonb_object_keys(failed)) AS failed
          FROM outbox WHERE side = $1 AND record_id = ANY ($2)`, [side, ids]),
@@ -232,17 +247,30 @@ export class Comparison {
       pool.query<{ record_id: string }>(
         `SELECT record_id FROM review_item
          WHERE kind = 'unknown_status' AND status = 'open' AND source = $1 AND record_id = ANY ($2)`, [side, ids]),
+      // The last value we know this side had: one it told us, or one we saved there.
+      pool.query<{ record_id: string; field: string; value: Value }>(
+        `SELECT DISTINCT ON (record_id, field) record_id, field, value FROM (
+           SELECT record_id, field, new_value AS value, occurred_at AS at FROM change_log
+           WHERE source = $1 AND record_id = ANY ($2)
+           UNION ALL
+           SELECT record_id, field, values -> field, sent_at FROM sent_write, jsonb_object_keys(values) AS field
+           WHERE side = $1 AND record_id = ANY ($2) AND result = 'saved') AS known
+         ORDER BY record_id, field, at DESC`, [side, ids]),
     ]);
     const outboxById = new Map(outbox.rows.map((r) => [r.record_id, r]));
     const lastResult = new Map(sent.rows.map((r) => [`${r.record_id} ${r.field}`, r.result]));
+    const lastSeen = new Map(seen.rows.map((r) => [`${r.record_id} ${r.field}`, r.value]));
     const heldIds = new Set(held.rows.map((r) => r.record_id));
 
     for (const d of found) {
       if (d.field === "*") continue;
       const row = outboxById.get(d.recordId);
       const result = lastResult.get(`${d.recordId} ${d.field}`);
-      if (row?.waiting.includes(d.field)) d.cause = "pending";
-      else if (row?.failed.includes(d.field) || (result !== undefined && result !== "saved")) d.cause = "unsent";
+      if (row?.waiting.includes(d.field)) {
+        // Our change is on its way. If this side also moved on by itself, we missed an edit.
+        const known = lastSeen.get(`${d.recordId} ${d.field}`);
+        d.cause = known !== undefined && known !== d.actual ? "missed" : "pending";
+      } else if (row?.failed.includes(d.field) || (result !== undefined && result !== "saved")) d.cause = "unsent";
       else if (d.field === "status" && !config.customerStatuses.has(String(d.actual)) && heldIds.has(d.recordId)) {
         d.cause = "held";
       }
@@ -267,7 +295,7 @@ export class Comparison {
 
   /** Missed edits go through the engine as events. Unsent writes go back in the outbox. */
   private async repair(run: Run): Promise<void> {
-    const { pool, queues, config } = this.o;
+    const { pool, engine, queues, config } = this.o;
     await pool.query(
       `UPDATE comparison_difference SET action = 'none'
        WHERE run_id = $1 AND cause NOT IN ('missed', 'conflict', 'unsent')`, [run.id]);
@@ -296,14 +324,22 @@ export class Comparison {
           actor: "comparison",
           changes: "*" in r.actual ? (r.actual["*"] as unknown as Values) : r.actual,
         }));
-        await queues[side].send(events);
+        // Straight through the engine, so everything is decided once the run is finished.
+        for (let i = 0; i < events.length; i += PARALLEL) {
+          await Promise.all(events.slice(i, i + PARALLEL).map(async (event) => {
+            await processWhenFree(engine, event).catch(async (error) => {
+              if (isDatabaseDown(error)) throw error;
+              await queues[side].send([event]);
+            });
+          }));
+        }
       }
       await inTransaction(pool, async (tx) => {
         for (const r of rows.filter((row) => row.unsent)) {
           await markPending(tx, config, r.side, { recordId: r.record_id, recordType: r.record_type }, Object.keys(r.actual));
         }
         await tx.query(
-          `UPDATE comparison_difference SET action = CASE cause WHEN 'unsent' THEN 'sent_again' ELSE 'event_created' END
+          `UPDATE comparison_difference SET action = CASE cause WHEN 'unsent' THEN 'sent_again' ELSE 'repaired' END
            WHERE id = ANY ($1)`, [rows.flatMap((r) => r.ids)]);
       });
     }

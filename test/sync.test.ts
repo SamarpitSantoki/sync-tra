@@ -1,8 +1,11 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { Comparison } from "../src/comparison.js";
 import type { SyncConfig } from "../src/config.js";
+import { RateLimitedError } from "../src/connector.js";
 import type { Pool } from "../src/db.js";
 import { RecordBusyError, SyncEngine, type ProcessResult } from "../src/engine.js";
 import { parseEvent } from "../src/events.js";
+import { checkWaiting, cleanUp } from "../src/housekeeping.js";
 import type { Side } from "../src/fields.js";
 import { MAX_ATTEMPTS, OutboxWriter } from "../src/outbox.js";
 import { SystemStub } from "../src/stubs/system-stub.js";
@@ -18,6 +21,8 @@ let time: number;
 let alerts: string[];
 let stubs: Record<Side, SystemStub>;
 let engine: SyncEngine;
+let comparison: Comparison;
+let config: SyncConfig;
 let writers: Record<Side, OutboxWriter>;
 
 const now = () => new Date(time);
@@ -26,10 +31,10 @@ const wait = (seconds: number) => void (time += seconds * 1000);
 beforeAll(async () => void (pool = await openTestDatabase("sync_test")));
 afterAll(() => pool.end());
 beforeEach(async () => {
-  await pool.query("TRUNCATE sync_record, inbound_event, change_log, outbox, sent_write, review_item, comparison_run, comparison_difference");
+  await pool.query("TRUNCATE sync_record, inbound_event, change_log, outbox, sent_write, review_item, comparison_run, comparison_difference, side_outage, repeated_alert");
   time = Date.parse("2026-11-02T11:30:00.000Z");
   alerts = [];
-  const config: SyncConfig = {
+  config = {
     syncUsers: { salesforce: SYNC_USER, portal: SYNC_USER },
     customerStatuses: new Set(["active", "paused"]),
     sendWaitMs: { salesforce: 0, portal: 0 },
@@ -41,6 +46,11 @@ beforeEach(async () => {
     portal: new SystemStub("portal", SYNC_USER, now),
   };
   engine = new SyncEngine(pool, stubs, config);
+  const queue = { send: async () => { throw new Error("Not used"); } };
+  comparison = new Comparison({
+    pool, connectors: stubs, engine, queues: { salesforce: queue, portal: queue }, config,
+    nightlyRepair: false, nightlyHour: 2, timeZone: "UTC",
+  });
   writers = {
     salesforce: new OutboxWriter(pool, stubs.salesforce, config),
     portal: new OutboxWriter(pool, stubs.portal, config),
@@ -71,6 +81,7 @@ async function settle(rounds = 30) {
   for (let i = 0; i < rounds; i++) {
     for (const side of SIDES) await receive(side);
     wait(20);
+    await comparison.runNext();
     for (const side of SIDES) await send(side);
     const { rows } = await pool.query("SELECT 1 FROM outbox WHERE cardinality(fields || sending) > 0");
     if (!rows.length && SIDES.every((s) => !stubs[s].outgoing.length)) return;
@@ -273,6 +284,71 @@ describe("failures", () => {
     await settle();
     expect(valuesOn("salesforce").city).toBe("Noida");
     expect(alerts).toHaveLength(2);
+  });
+
+  it("does not replace an edit we missed during an outage with an older waiting change", async () => {
+    await createContact();
+    stubs.salesforce.down = true;
+    stubs.portal.edit("contact", CONTACT, { city: "Noida", phone: "+933" });
+    await receive("portal");
+    await send("salesforce");
+    wait(60);
+    stubs.salesforce.muted = true;
+    stubs.salesforce.edit("contact", CONTACT, { city: "Agra" });
+    stubs.salesforce.muted = false;
+    wait(60);
+    stubs.salesforce.down = false;
+    await settle();
+    expect(SIDES.map((s) => [valuesOn(s).city, valuesOn(s).phone])).toEqual([["Agra", "+933"], ["Agra", "+933"]]);
+    expect(alerts).toEqual(["System is down, changes are waiting", "System is back, sending waiting changes"]);
+  });
+
+  it("waits when told it is too fast, without using up attempts or calling it an outage", async () => {
+    await createContact();
+    const write = stubs.salesforce.writeBatch.bind(stubs.salesforce);
+    stubs.salesforce.writeBatch = async () => { throw new RateLimitedError("too fast"); };
+    stubs.portal.edit("contact", CONTACT, { city: "Noida" });
+    await receive("portal");
+    for (let i = 0; i < 15; i++) {
+      await writers.salesforce.sendBatch();
+      wait(3);
+    }
+    stubs.salesforce.writeBatch = write;
+    await settle();
+    expect(valuesOn("salesforce").city).toBe("Noida");
+    expect(alerts).toEqual([]);
+  });
+
+  it("sends customers before contacts, in the batch size it is given", async () => {
+    config.batchSize = { portal: 1 };
+    stubs.salesforce.edit("contact", CONTACT, base);
+    wait(1);
+    stubs.salesforce.edit("customer", "001C1", { name: "Acme" });
+    stubs.salesforce.edit("customer", "001C2", { name: "Beta" });
+    await settle();
+    expect(stubs.portal.requests.map((r) => r.map((w) => w.recordId))).toEqual([["001C1"], ["001C2"], [CONTACT]]);
+  });
+
+  it("alerts once when changes wait too long, and deletes only old, finished rows", async () => {
+    await createContact();
+    stubs.salesforce.writeBatch = async () => { throw new Error("server error"); };
+    stubs.portal.edit("contact", CONTACT, { city: "Noida" });
+    await receive("portal");
+    for (const side of SIDES) await send(side);
+    await checkWaiting(pool, config);
+    expect(alerts).toEqual([]);
+    wait(6 * 60);
+    for (let i = 0; i < 2; i++) await checkWaiting(pool, config);
+    expect(alerts).toEqual(["Changes are waiting too long"]);
+
+    const count = async () => (await pool.query(
+      `SELECT (SELECT count(*)::int FROM inbound_event) AS events, (SELECT count(*)::int FROM sent_write) AS writes,
+         (SELECT count(*)::int FROM change_log) > 0 AS history`)).rows[0];
+    const before = await count();
+    await cleanUp(pool, now());
+    expect(await count()).toEqual(before);
+    await cleanUp(pool, new Date(time + 91 * 24 * 3600_000));
+    expect(await count()).toEqual({ events: 0, writes: 1, history: true }); // One write was never confirmed.
   });
 
   it("sends again if a writer crashed in the middle of a request", async () => {

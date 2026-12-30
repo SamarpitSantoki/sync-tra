@@ -10,6 +10,10 @@ export interface SyncConfig {
    * arrive while a request is running still go out together in the next one.
    */
   sendWaitMs: Record<Side, number>;
+  /** Most records in one request, 200 unless set. */
+  batchSize?: Partial<Record<Side, number>>;
+  /** How often to check whether a system that is down is back, 30 seconds unless set. */
+  outageCheckMs?: number;
   now: () => Date;
   alert: (message: string, details: Record<string, unknown>) => void;
 }

@@ -9,7 +9,7 @@ import { beat, createHeardFrom } from "./health.js";
 import { HttpConnector } from "./http-connector.js";
 import { OutboxWriter } from "./outbox.js";
 import { deadLetterName, Queue } from "./queue.js";
-import { RateLimiter, rateLimited } from "./rate-limit.js";
+import { rateLimited } from "./rate-limit.js";
 import { createReceiver } from "./receiver.js";
 import { connectRedis, SeenCache } from "./seen-cache.js";
 import { loadSettings } from "./settings.js";
@@ -46,18 +46,20 @@ if (s.ROLE !== "receiver") {
     syncUsers: { salesforce: s.SALESFORCE_SYNC_USER, portal: s.PORTAL_SYNC_USER },
     customerStatuses: new Set(s.CUSTOMER_STATUSES),
     sendWaitMs: { salesforce: s.SALESFORCE_SEND_WAIT_MS, portal: 0 },
+    batchSize: { salesforce: s.SALESFORCE_BATCH_SIZE },
+    outageCheckMs: s.OUTAGE_CHECK_SECONDS * 1000,
     now: () => new Date(),
     // One JSON line per alert, for the log-based alarm to match on.
     alert: (message, details) => console.error(JSON.stringify({ alert: message, ...details })),
   };
   const redis = connectRedis(s.REDIS_URL);
   const connectors: Record<Side, Connector> = {
-    salesforce: rateLimited(new HttpConnector("salesforce", s.SALESFORCE_URL),
-      new RateLimiter(redis, "salesforce"), new RateLimiter(redis, "salesforce-jobs", 2)),
+    salesforce: rateLimited(new HttpConnector("salesforce", s.SALESFORCE_URL), pool, s.SALESFORCE_REQUESTS_PER_SECOND),
     portal: new HttpConnector("portal", s.PORTAL_URL),
   };
+  const engine = new SyncEngine(pool, connectors, config);
   const comparison = new Comparison({
-    pool, connectors, queues, config,
+    pool, connectors, engine, queues, config,
     nightlyRepair: s.NIGHTLY_MODE === "repair",
     nightlyHour: s.NIGHTLY_HOUR,
     timeZone: s.BUSINESS_TIME_ZONE,
@@ -65,7 +67,7 @@ if (s.ROLE !== "receiver") {
   });
   const worker: Worker = new Worker({
     pool,
-    engine: new SyncEngine(pool, connectors, config),
+    engine,
     seen: new SeenCache(redis),
     queues,
     deadLetters: {

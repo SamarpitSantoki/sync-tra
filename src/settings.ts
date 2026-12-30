@@ -17,6 +17,10 @@ const schema = z.object({
   SALESFORCE_SYNC_USER: z.string().toLowerCase(),
   PORTAL_SYNC_USER: z.string().toLowerCase(),
   CUSTOMER_STATUSES: list,
+  /** Never exceeded, across all workers. Salesforce is assumed to allow 100. */
+  SALESFORCE_REQUESTS_PER_SECOND: z.coerce.number().positive().default(85),
+  SALESFORCE_BATCH_SIZE: z.coerce.number().int().min(1).max(200).default(200),
+  OUTAGE_CHECK_SECONDS: z.coerce.number().positive().default(30),
   /** Raise to 1000 or 2000 only if we get close to the daily Salesforce quota. */
   SALESFORCE_SEND_WAIT_MS: z.coerce.number().int().nonnegative().default(0),
   /** Workers per queue. Each one handles up to 10 events at a time. */
