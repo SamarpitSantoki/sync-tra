@@ -4,7 +4,23 @@ import pg from "pg";
 export type Pool = pg.Pool;
 export type Client = pg.PoolClient;
 
-export const createPool = (connectionString: string): Pool => new pg.Pool({ connectionString });
+export function createPool(connectionString: string, max = 20): Pool {
+  const pool = new pg.Pool({ connectionString, max, connectionTimeoutMillis: 5_000 });
+  // A dropped connection without a listener crashes the process. The pool only listens
+  // while a connection is idle. In use, the query fails too, so nothing is hidden here.
+  pool.on("error", (error) => console.error("Idle database connection lost:", error.message));
+  pool.on("connect", (client) => void client.on("error", () => {}));
+  return pool;
+}
+
+/** True when the database itself is unavailable, not when a query is wrong. */
+export function isDatabaseDown(error: unknown): boolean {
+  const { code, message } = error as { code?: string; message?: string };
+  if (code && /^(08...|57P0[123]|53300|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH)$/.test(code)) {
+    return true;
+  }
+  return /^(Connection terminated|timeout exceeded when trying to connect)/.test(message ?? "");
+}
 
 export async function inTransaction<T>(pool: Pool, work: (tx: Client) => Promise<T>): Promise<T> {
   const tx = await pool.connect();

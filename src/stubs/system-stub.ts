@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { OutageError, type Connector, type RecordWrite, type WriteResult } from "../connector.js";
 import type { RecordType, Side, Values } from "../fields.js";
 
@@ -24,7 +25,6 @@ export class SystemStub implements Connector {
   /** Automation that runs after our writes, like a Salesforce flow. */
   automation: (values: Values) => Values = () => ({});
 
-  private nextEvent = 1;
 
   constructor(
     readonly side: Side,
@@ -75,7 +75,7 @@ export class SystemStub implements Connector {
     if (!Object.keys(changed).length) return;
 
     this.outgoing.push({
-      eventId: `${this.side}_${this.nextEvent++}`,
+      eventId: `${this.side}_${randomUUID()}`,
       recordId,
       objectType: type === "customer" ? "Customer" : "Contact",
       occurredAt: this.now().toISOString(),

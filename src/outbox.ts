@@ -49,6 +49,9 @@ interface Claim {
 
 /** Sends one side's outbox. Several can run at the same time. */
 export class OutboxWriter {
+  /** Set while the other system is down, so a backlog does not hammer it. */
+  private downUntil: number | null = null;
+
   constructor(
     private readonly pool: Pool,
     private readonly connector: Connector,
@@ -57,6 +60,7 @@ export class OutboxWriter {
 
   /** Sends one batch and returns how many records were in it. Zero means nothing is due. */
   async sendBatch(): Promise<number> {
+    if (this.downUntil !== null && this.config.now().getTime() < this.downUntil) return 0;
     const claim = await this.claim();
     if (!claim) return 0;
 
@@ -66,6 +70,10 @@ export class OutboxWriter {
     } catch (error) {
       await this.requestFailed(claim, error as Error);
       return claim.writes.length;
+    }
+    if (this.downUntil !== null) {
+      this.downUntil = null;
+      this.config.alert("System is back, sending waiting changes", { side: this.connector.side });
     }
     await this.settle(claim, results);
     return claim.writes.length;
@@ -118,13 +126,16 @@ export class OutboxWriter {
   /** The request itself failed, so we do not know which records were saved. */
   private async requestFailed(claim: Claim, error: Error): Promise<void> {
     if (error instanceof OutageError) {
+      if (this.downUntil === null) {
+        this.config.alert("System is down, changes are waiting", { side: this.connector.side });
+      }
+      this.downUntil = this.config.now().getTime() + OUTAGE_RETRY_MS;
       await this.pool.query(
         `UPDATE outbox SET fields = ARRAY(SELECT DISTINCT unnest(fields || sending)), sending = '{}',
            claim_id = NULL, locked_until = NULL, last_error = $2, due_at = $3
          WHERE claim_id = $1`,
         [claim.id, error.message, later(this.config.now(), OUTAGE_RETRY_MS)],
       );
-      this.config.alert("System is down, changes are waiting", { side: this.connector.side });
       return;
     }
     await inTransaction(this.pool, async (tx) => {

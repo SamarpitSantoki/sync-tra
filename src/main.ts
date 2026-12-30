@@ -1,0 +1,84 @@
+import { SQSClient } from "@aws-sdk/client-sqs";
+import { defaultSendWindow, type SyncConfig } from "./config.js";
+import type { Connector } from "./connector.js";
+import { createPool } from "./db.js";
+import { SyncEngine } from "./engine.js";
+import type { Side } from "./fields.js";
+import { createHeardFrom } from "./health.js";
+import { HttpConnector } from "./http-connector.js";
+import { OutboxWriter } from "./outbox.js";
+import { deadLetterName, Queue } from "./queue.js";
+import { RateLimiter, rateLimited } from "./rate-limit.js";
+import { createReceiver } from "./receiver.js";
+import { connectRedis, SeenCache } from "./seen-cache.js";
+import { loadSettings } from "./settings.js";
+import { Worker } from "./worker.js";
+
+const s = loadSettings();
+const pool = createPool(s.DATABASE_URL, Math.max(20, s.POLLERS_PER_QUEUE * 20));
+const sqs = new SQSClient({});
+const queues: Record<Side, Queue> = {
+  salesforce: await Queue.open(sqs, s.SALESFORCE_QUEUE),
+  portal: await Queue.open(sqs, s.PORTAL_QUEUE),
+};
+const stops: (() => Promise<unknown>)[] = [];
+
+if (s.ROLE !== "worker") {
+  const receiver = createReceiver({
+    secrets: { salesforce: s.SALESFORCE_WEBHOOK_SECRETS, portal: s.PORTAL_WEBHOOK_SECRETS },
+    queues,
+    heardFrom: createHeardFrom(pool),
+  });
+  await receiver.listen({ port: s.PORT, host: "0.0.0.0" });
+  console.log(`Receiver is listening on ${s.PORT}`);
+  stops.push(() => receiver.close());
+}
+
+if (s.ROLE !== "receiver") {
+  const config: SyncConfig = {
+    syncUsers: { salesforce: s.SALESFORCE_SYNC_USER, portal: s.PORTAL_SYNC_USER },
+    customerStatuses: new Set(s.CUSTOMER_STATUSES),
+    sendWindow: defaultSendWindow,
+    now: () => new Date(),
+    // One JSON line per alert, for the log-based alarm to match on.
+    alert: (message, details) => console.error(JSON.stringify({ alert: message, ...details })),
+  };
+  const redis = connectRedis(s.REDIS_URL);
+  const connectors: Record<Side, Connector> = {
+    salesforce: rateLimited(new HttpConnector("salesforce", s.SALESFORCE_URL), new RateLimiter(redis, "salesforce")),
+    portal: new HttpConnector("portal", s.PORTAL_URL),
+  };
+  const worker = new Worker({
+    pool,
+    engine: new SyncEngine(pool, connectors, config),
+    seen: new SeenCache(redis),
+    queues,
+    deadLetters: {
+      salesforce: await Queue.open(sqs, deadLetterName(s.SALESFORCE_QUEUE)),
+      portal: await Queue.open(sqs, deadLetterName(s.PORTAL_QUEUE)),
+    },
+    writers: {
+      salesforce: new OutboxWriter(pool, connectors.salesforce, config),
+      portal: new OutboxWriter(pool, connectors.portal, config),
+    },
+    config,
+    businessHours: {
+      timeZone: s.BUSINESS_TIME_ZONE, startHour: s.BUSINESS_START_HOUR, endHour: s.BUSINESS_END_HOUR,
+    },
+    pollersPerQueue: s.POLLERS_PER_QUEUE,
+  });
+  worker.start();
+  console.log("Worker is running");
+  stops.push(() => worker.stop(), async () => redis.destroy());
+}
+
+let stopping = false;
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.on(signal, async () => {
+    if (stopping) return;
+    stopping = true;
+    for (const stop of stops) await stop();
+    await pool.end();
+    process.exit(0);
+  });
+}

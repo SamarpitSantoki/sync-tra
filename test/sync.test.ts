@@ -1,13 +1,14 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { defaultSendWindow, type SyncConfig } from "../src/config.js";
-import { createPool, migrate } from "../src/db.js";
+import type { Pool } from "../src/db.js";
 import { RecordBusyError, SyncEngine, type ProcessResult } from "../src/engine.js";
 import { parseEvent } from "../src/events.js";
 import type { Side } from "../src/fields.js";
 import { MAX_ATTEMPTS, OutboxWriter } from "../src/outbox.js";
 import { SystemStub } from "../src/stubs/system-stub.js";
+import { openTestDatabase } from "./database.js";
 
-const pool = createPool(process.env.TEST_DATABASE_URL ?? "postgres://postgres@localhost:5432/sync_test");
+let pool: Pool;
 const SIDES: Side[] = ["salesforce", "portal"];
 const SYNC_USER = "sync@service.example";
 const CONTACT = "0031A00000Abc";
@@ -22,10 +23,10 @@ let writers: Record<Side, OutboxWriter>;
 const now = () => new Date(time);
 const wait = (seconds: number) => void (time += seconds * 1000);
 
-beforeAll(() => migrate(pool));
+beforeAll(async () => void (pool = await openTestDatabase("sync_test")));
 afterAll(() => pool.end());
 beforeEach(async () => {
-  await pool.query("TRUNCATE sync_record, inbound_event, change_log, outbox, sent_write");
+  await pool.query("TRUNCATE sync_record, inbound_event, change_log, outbox, sent_write, review_item");
   time = Date.parse("2026-11-02T11:30:00.000Z");
   alerts = [];
   const config: SyncConfig = {
@@ -195,7 +196,9 @@ describe("sync", () => {
     stubs.salesforce.edit("customer", "001C1", { name: "Acme Ltd", status: "on ice" });
     await settle();
     expect(valuesOn("portal", "001C1")).toEqual({ name: "Acme Ltd", status: "active" });
-    expect(alerts).toEqual(["Unknown status held"]);
+    expect(alerts).toEqual(["Unknown status needs review"]);
+    const { rows } = await pool.query("SELECT kind, record_id, event->'changes' AS changes FROM review_item");
+    expect(rows).toEqual([{ kind: "unknown_status", record_id: "001C1", changes: { status: "on ice" } }]);
   });
 });
 
@@ -249,9 +252,11 @@ describe("failures", () => {
       await writers.salesforce.sendBatch();
     }
     expect((await pool.query("SELECT attempts FROM outbox WHERE side = 'salesforce'")).rows).toEqual([{ attempts: 0 }]);
+    expect(alerts).toEqual(["System is down, changes are waiting"]);
     stubs.salesforce.down = false;
     await settle();
     expect(valuesOn("salesforce").city).toBe("Noida");
+    expect(alerts).toHaveLength(2);
   });
 
   it("sends again if a writer crashed in the middle of a request", async () => {

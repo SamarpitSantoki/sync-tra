@@ -1,0 +1,29 @@
+import { z } from "zod";
+
+const list = z.string().transform((v) => v.split(",").map((s) => s.trim()).filter(Boolean)).pipe(z.array(z.string()).min(1));
+
+const schema = z.object({
+  ROLE: z.enum(["receiver", "worker", "all"]).default("all"),
+  PORT: z.coerce.number().default(3000),
+  DATABASE_URL: z.string(),
+  REDIS_URL: z.string(),
+  SALESFORCE_QUEUE: z.string().default("salesforce-ingest"),
+  PORTAL_QUEUE: z.string().default("portal-ingest"),
+  /** Comma separated, so a secret can be replaced without downtime. */
+  SALESFORCE_WEBHOOK_SECRETS: list,
+  PORTAL_WEBHOOK_SECRETS: list,
+  SALESFORCE_URL: z.url(),
+  PORTAL_URL: z.url(),
+  SALESFORCE_SYNC_USER: z.string().toLowerCase(),
+  PORTAL_SYNC_USER: z.string().toLowerCase(),
+  CUSTOMER_STATUSES: list,
+  /** Workers per queue. Each one handles up to 10 events at a time. */
+  POLLERS_PER_QUEUE: z.coerce.number().int().positive().default(2),
+  /** Silence only matters while people work, Monday to Friday. */
+  BUSINESS_TIME_ZONE: z.string().default("UTC"),
+  BUSINESS_START_HOUR: z.coerce.number().default(9),
+  BUSINESS_END_HOUR: z.coerce.number().default(18),
+});
+export type Settings = z.infer<typeof schema>;
+
+export const loadSettings = (env = process.env): Settings => schema.parse(env);

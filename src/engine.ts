@@ -63,7 +63,13 @@ export class SyncEngine {
 
         if (field === "status" && value !== null && !this.config.customerStatuses.has(String(value))) {
           outcome = "held";
-          alerts.push(["Unknown status held", { recordId: event.recordId, status: value, source: event.source }]);
+          await tx.query(
+            `INSERT INTO review_item (kind, dedupe_key, source, record_id, reason, event, created_at)
+             VALUES ('unknown_status', $1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+            [`status:${event.source}:${event.recordId}:${event.eventId}`, event.source, event.recordId,
+              `Unknown status "${value}"`, JSON.stringify({ ...event, changes: { status: value } }), this.config.now()],
+          );
+          alerts.push(["Unknown status needs review", { recordId: event.recordId, status: value, source: event.source }]);
         } else if (fromSync && (await this.isOwnWrite(tx, event, field, value))) {
           outcome = "echo";
           // That side now shows an older value of ours, so send the current one again.

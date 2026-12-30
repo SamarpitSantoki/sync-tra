@@ -1,7 +1,98 @@
+# Local setup only. The passwords and secrets here are placeholders.
+x-app: &app
+  build: .
+  image: sync-tra
+  init: true
+  environment: &env
+    DATABASE_URL: postgres://postgres@postgres:5432/sync
+    REDIS_URL: redis://redis:6379
+    AWS_ENDPOINT_URL: http://localstack:4566
+    AWS_REGION: us-east-1
+    AWS_ACCESS_KEY_ID: test
+    AWS_SECRET_ACCESS_KEY: test
+    SALESFORCE_WEBHOOK_SECRETS: local-salesforce-secret
+    PORTAL_WEBHOOK_SECRETS: local-portal-secret
+    SALESFORCE_URL: http://salesforce-stub:4000
+    PORTAL_URL: http://portal-stub:4000
+    SALESFORCE_SYNC_USER: sync@service.example
+    PORTAL_SYNC_USER: sync@service.example
+    CUSTOMER_STATUSES: ${CUSTOMER_STATUSES:-active,paused}
+  depends_on:
+    setup: { condition: service_completed_successfully }
+
+x-stub: &stub
+  image: sync-tra
+  init: true
+  command: ["node", "--import", "tsx", "src/stubs/server.ts"]
+  depends_on: [receiver]
+
 services:
   postgres:
-    image: postgres:16
+    image: postgres:16-alpine
     environment:
       POSTGRES_HOST_AUTH_METHOD: trust
-      POSTGRES_DB: sync_test
+      POSTGRES_DB: sync
     ports: ["127.0.0.1:5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d sync"]
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  localstack:
+    # Pinned: this version runs without a LocalStack account.
+    image: localstack/localstack:4.9
+    environment:
+      SERVICES: sqs
+      # Queue addresses use the host name of the caller, so they work in and out of Docker.
+      SQS_ENDPOINT_STRATEGY: dynamic
+    ports: ["127.0.0.1:4566:4566"]
+    healthcheck:
+      # The built-in check looks up a public hostname, so it fails offline.
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:4566/_localstack/health"]
+      interval: 2s
+      retries: 60
+
+  setup:
+    <<: *app
+    command: ["node", "--import", "tsx", "src/setup-local.ts"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      localstack: { condition: service_healthy }
+
+  receiver:
+    <<: *app
+    environment: { <<: *env, ROLE: receiver }
+    ports: ["127.0.0.1:3000:3000"]
+
+  worker:
+    <<: *app
+    environment: { <<: *env, ROLE: worker }
+    # Time to finish the work in hand.
+    stop_grace_period: 60s
+
+  salesforce-stub:
+    <<: *stub
+    environment:
+      SIDE: salesforce
+      SYNC_USER: sync@service.example
+      WEBHOOK_URL: http://receiver:3000/webhooks/salesforce
+      WEBHOOK_SECRET: local-salesforce-secret
+    ports: ["127.0.0.1:4001:4000"]
+
+  portal-stub:
+    <<: *stub
+    environment:
+      SIDE: portal
+      SYNC_USER: sync@service.example
+      WEBHOOK_URL: http://receiver:3000/webhooks/portal
+      WEBHOOK_SECRET: local-portal-secret
+    ports: ["127.0.0.1:4002:4000"]
