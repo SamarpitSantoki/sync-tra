@@ -26,7 +26,7 @@ const wait = (seconds: number) => void (time += seconds * 1000);
 beforeAll(async () => void (pool = await openTestDatabase("sync_test")));
 afterAll(() => pool.end());
 beforeEach(async () => {
-  await pool.query("TRUNCATE sync_record, inbound_event, change_log, outbox, sent_write, review_item");
+  await pool.query("TRUNCATE sync_record, inbound_event, change_log, outbox, sent_write, review_item, comparison_run, comparison_difference");
   time = Date.parse("2026-11-02T11:30:00.000Z");
   alerts = [];
   const config: SyncConfig = {

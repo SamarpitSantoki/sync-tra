@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { OutageError, type Connector, type RecordWrite } from "./connector.js";
+import { OutageError, type Connector, type ListOptions, type RecordWrite } from "./connector.js";
 import type { RecordType, Side } from "./fields.js";
 
 /** Must stay well under the outbox lock of 60 seconds. */
@@ -10,6 +10,15 @@ const resultsSchema = z.object({
     z.object({ recordId: z.string(), ok: z.literal(true) }),
     z.object({ recordId: z.string(), ok: z.literal(false), error: z.string(), field: z.string().optional() }),
   ])),
+});
+
+const listSchema = z.object({
+  records: z.array(z.object({
+    recordId: z.string().min(1),
+    values: z.record(z.string(), z.unknown()),
+    deleted: z.boolean(),
+    modifiedAt: z.coerce.date(),
+  })),
 });
 
 /**
@@ -32,6 +41,13 @@ export class HttpConnector implements Connector {
       body: JSON.stringify({ writes }),
     });
     return resultsSchema.parse(await this.json(response)).results;
+  }
+
+  async listRecords(type: RecordType, { after, limit, modifiedSince }: ListOptions) {
+    const query = new URLSearchParams({ after, limit: String(limit) });
+    if (modifiedSince) query.set("modifiedSince", modifiedSince.toISOString());
+    const response = await this.request(`/records/${type}?${query}`);
+    return listSchema.parse(await this.json(response)).records;
   }
 
   private async request(path: string, init?: RequestInit): Promise<Response> {

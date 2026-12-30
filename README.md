@@ -8,7 +8,7 @@ webhooks -> receiver -> SQS (one queue per side) -> worker -> Postgres -> worker
 ```
 
 Salesforce and the portal are stubs for now. Not built yet: the real connectors, the
-startup and nightly comparison jobs, and cleaning up old events.
+first load of existing data, and cleaning up old events.
 
 ## Run it
 
@@ -47,6 +47,25 @@ docker compose exec worker npm run review dismiss 12
 The five customer statuses are examples. To change them, edit `CUSTOMER_STATUSES`, restart the workers, then retry.
 A retried event keeps its original edit time, so it never replaces a newer edit.
 
+## Finding missed edits
+
+- **Catch-up:** runs when the receiver starts, when it could not queue events for over
+  2 minutes, and when a system comes back from an outage. It compares only what changed
+  since then, and always repairs.
+- **Nightly:** compares everything at `NIGHTLY_HOUR` in `BUSINESS_TIME_ZONE`, 2 am by
+  default. It only reports until you set `NIGHTLY_MODE=repair`.
+
+```sh
+docker compose exec worker npm run compare        # recent runs and what the last one found
+docker compose exec worker npm run compare now    # start a full comparison
+```
+
+To see it work, POST `{"muted":true}` to `/mute` on a stub, make an edit, unmute, and run
+a comparison with `NIGHTLY_MODE=repair docker compose up -d`.
+
+A repair knows when the record last changed, but not when each field did. If both sides
+changed one field, the later record wins and the report calls it a `conflict`.
+
 ## Webhooks
 
 `POST /webhooks/salesforce` or `/webhooks/portal`, with one event or a list of up to 200.
@@ -69,6 +88,8 @@ Secrets are comma separated, so a new one can be added before the old one is rem
 - Edits are sent right away. While one request runs, new edits collect for the next one,
   so batches grow with load. `SALESFORCE_SEND_WAIT_MS` adds a wait if quota gets tight.
 - A portal event for a record Salesforce never sent us is retried, then goes to review.
+- A connector must list records in plain character order of their ID, and return null for
+  empty fields. A field that is left out is treated as hidden, not as empty.
 - Redis only saves work. Everything stays correct without it.
 - Connectors must time out well within 60 seconds, when a record's lock expires.
 - Give workers up to 60 seconds to stop. Killing one early delays its events by a minute.

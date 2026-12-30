@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { OutageError, type Connector, type RecordWrite, type WriteResult } from "../connector.js";
-import type { RecordType, Side, Values } from "../fields.js";
+import { OutageError, type Connector, type ListOptions, type ListedRecord, type RecordWrite, type WriteResult } from "../connector.js";
+import { fieldNames, type RecordType, type Side, type Values } from "../fields.js";
 
 interface StoredRecord {
   type: RecordType;
   values: Values;
+  modifiedAt: Date;
 }
 
 /**
@@ -18,13 +19,14 @@ export class SystemStub implements Connector {
   readonly requests: RecordWrite[][] = [];
 
   down = false;
+  /** Changes are saved, but nobody is told. */
+  muted = false;
   /** Save the next request but fail before replying. */
   loseNextReply = false;
   /** Return an error message to refuse a field. */
   refuse: (field: string, value: unknown) => string | undefined = () => undefined;
   /** Automation that runs after our writes, like a Salesforce flow. */
   automation: (values: Values) => Values = () => ({});
-
 
   constructor(
     readonly side: Side,
@@ -40,6 +42,20 @@ export class SystemStub implements Connector {
   async getRecord(_type: RecordType, recordId: string) {
     if (this.down) throw new OutageError(`${this.side} is down`);
     return this.records.get(recordId)?.values ?? null;
+  }
+
+  async listRecords(type: RecordType, { after, limit, modifiedSince }: ListOptions): Promise<ListedRecord[]> {
+    if (this.down) throw new OutageError(`${this.side} is down`);
+    return [...this.records]
+      .filter(([id, r]) => r.type === type && id > after && (!modifiedSince || r.modifiedAt >= modifiedSince))
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .slice(0, limit)
+      .map(([recordId, r]) => ({
+        recordId,
+        values: Object.fromEntries(fieldNames(type).map((field) => [field, r.values[field] ?? null])),
+        deleted: r.values.deleted === true,
+        modifiedAt: r.modifiedAt,
+      }));
   }
 
   async writeBatch(type: RecordType, writes: RecordWrite[]): Promise<WriteResult[]> {
@@ -64,7 +80,7 @@ export class SystemStub implements Connector {
   }
 
   private save(type: RecordType, recordId: string, values: Values, user: string): void {
-    const record = this.records.get(recordId) ?? { type, values: {} };
+    const record = this.records.get(recordId) ?? { type, values: {}, modifiedAt: this.now() };
     this.records.set(recordId, record);
 
     const changed = Object.fromEntries(
@@ -73,6 +89,8 @@ export class SystemStub implements Connector {
     Object.assign(record.values, changed);
     const { deleted, ...changedFields } = changed;
     if (!Object.keys(changed).length) return;
+    record.modifiedAt = this.now();
+    if (this.muted) return;
 
     this.outgoing.push({
       eventId: `${this.side}_${randomUUID()}`,

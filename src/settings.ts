@@ -25,6 +25,10 @@ const schema = z.object({
   BUSINESS_TIME_ZONE: z.string().default("UTC"),
   BUSINESS_START_HOUR: z.coerce.number().default(9),
   BUSINESS_END_HOUR: z.coerce.number().default(18),
+  /** Local hour the nightly comparison starts, in BUSINESS_TIME_ZONE. */
+  NIGHTLY_HOUR: z.coerce.number().int().min(0).max(20).default(2),
+  /** Leave on "report" for the first two weeks, then switch to "repair". */
+  NIGHTLY_MODE: z.enum(["report", "repair"]).default("report"),
 });
 export type Settings = z.infer<typeof schema>;
 

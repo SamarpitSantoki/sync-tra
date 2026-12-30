@@ -33,6 +33,11 @@ export class Queue {
     return new Queue(sqs, QueueUrl!, name);
   }
 
+  /** Fails when the queue cannot be reached. */
+  async ping(): Promise<void> {
+    await this.sqs.send(new GetQueueAttributesCommand({ QueueUrl: this.url, AttributeNames: ["QueueArn"] }));
+  }
+
   /** Resolves only when every event is safely on the queue. */
   async send(events: ChangeEvent[], delaySeconds = 0): Promise<void> {
     for (let i = 0; i < events.length; i += 10) {

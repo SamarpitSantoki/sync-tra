@@ -138,8 +138,8 @@ export class SyncEngine {
 
   private async lockRecord(tx: Client, event: ChangeEvent) {
     const inserted = await tx.query(
-      `INSERT INTO sync_record (record_id, record_type) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-      [event.recordId, event.recordType],
+      `INSERT INTO sync_record (record_id, record_type, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+      [event.recordId, event.recordType, this.config.now()],
     );
     try {
       const { rows } = await tx.query<{ record_type: string; fields: RecordState }>(

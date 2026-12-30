@@ -17,6 +17,7 @@ x-app: &app
     SALESFORCE_SYNC_USER: sync@service.example
     PORTAL_SYNC_USER: sync@service.example
     CUSTOMER_STATUSES: ${CUSTOMER_STATUSES:-prospect,onboarding,active,paused,closed}
+    NIGHTLY_MODE: ${NIGHTLY_MODE:-report}
   depends_on:
     setup: { condition: service_completed_successfully }
 

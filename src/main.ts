@@ -1,10 +1,11 @@
 import { SQSClient } from "@aws-sdk/client-sqs";
+import { Comparison } from "./comparison.js";
 import type { SyncConfig } from "./config.js";
 import type { Connector } from "./connector.js";
 import { createPool } from "./db.js";
 import { SyncEngine } from "./engine.js";
 import type { Side } from "./fields.js";
-import { createHeardFrom } from "./health.js";
+import { beat, createHeardFrom } from "./health.js";
 import { HttpConnector } from "./http-connector.js";
 import { OutboxWriter } from "./outbox.js";
 import { deadLetterName, Queue } from "./queue.js";
@@ -29,6 +30,12 @@ if (s.ROLE !== "worker") {
     queues,
     heardFrom: createHeardFrom(pool),
   });
+  const saveBeat = (isStartup = false) =>
+    beat(pool, () => Promise.all([queues.salesforce.ping(), queues.portal.ping()]), new Date(), isStartup)
+      .catch((error: Error) => console.warn("Health check failed:", error.message));
+  await saveBeat(true);
+  const beats = setInterval(() => void saveBeat(), 60_000);
+  stops.push(async () => clearInterval(beats));
   await receiver.listen({ port: s.PORT, host: "0.0.0.0" });
   console.log(`Receiver is listening on ${s.PORT}`);
   stops.push(() => receiver.close());
@@ -45,10 +52,18 @@ if (s.ROLE !== "receiver") {
   };
   const redis = connectRedis(s.REDIS_URL);
   const connectors: Record<Side, Connector> = {
-    salesforce: rateLimited(new HttpConnector("salesforce", s.SALESFORCE_URL), new RateLimiter(redis, "salesforce")),
+    salesforce: rateLimited(new HttpConnector("salesforce", s.SALESFORCE_URL),
+      new RateLimiter(redis, "salesforce"), new RateLimiter(redis, "salesforce-jobs", 2)),
     portal: new HttpConnector("portal", s.PORTAL_URL),
   };
-  const worker = new Worker({
+  const comparison = new Comparison({
+    pool, connectors, queues, config,
+    nightlyRepair: s.NIGHTLY_MODE === "repair",
+    nightlyHour: s.NIGHTLY_HOUR,
+    timeZone: s.BUSINESS_TIME_ZONE,
+    isStopping: () => worker.isStopping,
+  });
+  const worker: Worker = new Worker({
     pool,
     engine: new SyncEngine(pool, connectors, config),
     seen: new SeenCache(redis),
@@ -62,6 +77,7 @@ if (s.ROLE !== "receiver") {
       portal: new OutboxWriter(pool, connectors.portal, config),
     },
     config,
+    comparison,
     businessHours: {
       timeZone: s.BUSINESS_TIME_ZONE, startHour: s.BUSINESS_START_HOUR, endHour: s.BUSINESS_END_HOUR,
     },

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, connect, type Server, type Socket } from "node:net";
 import { SQSClient } from "@aws-sdk/client-sqs";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { Comparison, requestCatchUp } from "../src/comparison.js";
 import { type SyncConfig } from "../src/config.js";
 import { OutageError } from "../src/connector.js";
 import { createPool, type Pool } from "../src/db.js";
@@ -49,7 +50,7 @@ afterAll(async () => {
   await pool.end();
 });
 beforeEach(async () => {
-  await pool.query("TRUNCATE sync_record, inbound_event, change_log, outbox, sent_write, review_item, side_health");
+  await pool.query("TRUNCATE sync_record, inbound_event, change_log, outbox, sent_write, review_item, side_health, comparison_run, comparison_difference");
   const name = `test-${randomUUID()}`;
   const open = async (side: Side) => {
     await createQueueWithDeadLetters(sqs, `${name}-${side}`);
@@ -91,6 +92,10 @@ function startWorker(database = pool): void {
       portal: new OutboxWriter(database, stubs.portal, config),
     },
     config,
+    comparison: new Comparison({
+      pool: database, connectors: stubs, queues, config, nightlyRepair: false, nightlyHour: 2, timeZone: "UTC",
+    }),
+    comparisonCheckMs: 200,
     businessHours,
     pollersPerQueue: 2,
     longPollSeconds: 1,
@@ -241,6 +246,14 @@ describe("worker", () => {
     stubs.salesforce.edit("contact", "c1", { fullName: "Asha", customerId: "a1" });
     await deliver("salesforce");
     await stopped;
+    startWorker();
+    await eventually(() => stubs.portal.records.has("c1")).toBe(true);
+  });
+
+  it("runs a waiting catch-up in the background", async () => {
+    stubs.salesforce.edit("contact", "c1", { fullName: "Asha", customerId: "a1" });
+    stubs.salesforce.outgoing.length = 0;
+    await requestCatchUp(pool, now(), now(), "test");
     startWorker();
     await eventually(() => stubs.portal.records.has("c1")).toBe(true);
   });

@@ -1,3 +1,4 @@
+import { requestCatchUp } from "./comparison.js";
 import type { SyncConfig } from "./config.js";
 import type { Pool } from "./db.js";
 import type { Side } from "./fields.js";
@@ -5,6 +6,7 @@ import type { Side } from "./fields.js";
 const SILENCE_MS = 30 * 60_000;
 const REPEAT_ALERT_MS = 60 * 60_000;
 const SAVE_EVERY_MS = 10_000;
+const GAP_MS = 2 * 60_000;
 
 export interface BusinessHours {
   timeZone: string;
@@ -27,12 +29,17 @@ export function createHeardFrom(pool: Pool, now = () => new Date()): (side: Side
   };
 }
 
-export function isBusinessTime(at: Date, { timeZone, startHour, endHour }: BusinessHours): boolean {
-  const parts = new Intl.DateTimeFormat("en-GB", { timeZone, weekday: "short", hour: "2-digit", hourCycle: "h23" })
-    .formatToParts(at);
+export function localTime(at: Date, timeZone: string): { weekday: string; hour: number; date: string } {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone, weekday: "short", hour: "2-digit", hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(at);
   const get = (type: string) => parts.find((p) => p.type === type)!.value;
-  const hour = Number(get("hour"));
-  return !["Sat", "Sun"].includes(get("weekday")) && hour >= startHour && hour < endHour;
+  return { weekday: get("weekday"), hour: Number(get("hour")), date: `${get("year")}-${get("month")}-${get("day")}` };
+}
+
+export function isBusinessTime(at: Date, { timeZone, startHour, endHour }: BusinessHours): boolean {
+  const { weekday, hour } = localTime(at, timeZone);
+  return !["Sat", "Sun"].includes(weekday) && hour >= startHour && hour < endHour;
 }
 
 /** Alerts when a side has said nothing for 30 minutes, at most once an hour across all workers. */
@@ -52,4 +59,23 @@ export async function checkSilence(pool: Pool, config: Pick<SyncConfig, "now" | 
     [now, new Date(now.getTime() - SILENCE_MS), new Date(now.getTime() - REPEAT_ALERT_MS)],
   );
   for (const { side, last_seen_at } of rows) config.alert("No events received", { side, lastSeen: last_seen_at });
+}
+
+/**
+ * Call every minute from the receiver, and once at startup. Records that webhooks can be
+ * received and queued. After a gap it asks for a catch-up of whatever we may have missed.
+ */
+export async function beat(pool: Pool, canQueue: () => Promise<unknown>, now: Date, isStartup = false): Promise<void> {
+  await canQueue();
+  const { rows } = await pool.query<{ last_healthy_at: Date }>("SELECT last_healthy_at FROM receiver_health");
+  const last = rows[0]?.last_healthy_at;
+  // Ask first. If we stop in between, the next beat still sees the gap.
+  if (last && (isStartup || now.getTime() - last.getTime() > GAP_MS)) {
+    await requestCatchUp(pool, last, now, isStartup ? "Receiver started" : "Receiver could not queue events");
+  }
+  await pool.query(
+    `INSERT INTO receiver_health (last_healthy_at) VALUES ($1)
+     ON CONFLICT (id) DO UPDATE SET last_healthy_at = GREATEST(receiver_health.last_healthy_at, excluded.last_healthy_at)`,
+    [now],
+  );
 }

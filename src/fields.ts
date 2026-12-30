@@ -15,6 +15,8 @@ const FIELDS: Record<RecordType, Record<string, (value: string) => string>> = {
   contact: { fullName: text, phone, email: lower, city: text, owner: lower, customerId: text },
 };
 
+export const fieldNames = (type: RecordType): string[] => Object.keys(FIELDS[type]);
+
 /** A new record needs these before it can be created on the other side. */
 export const REQUIRED: Record<RecordType, string[]> = {
   customer: ["name"],

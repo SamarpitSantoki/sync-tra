@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import type { Comparison } from "./comparison.js";
 import type { SyncConfig } from "./config.js";
 import { OutageError } from "./connector.js";
 import { isDatabaseDown, type Pool } from "./db.js";
@@ -27,11 +28,13 @@ export interface WorkerOptions {
   deadLetters: Record<Side, Queue>;
   writers: Record<Side, OutboxWriter>;
   config: SyncConfig;
+  comparison: Comparison;
   businessHours: BusinessHours;
   pollersPerQueue: number;
   /** Shorter in tests. */
   longPollSeconds?: number;
   databaseCheckMs?: number;
+  comparisonCheckMs?: number;
 }
 
 /** Runs the background loops: reading queues, sending the outbox, dead letters and the silence check. */
@@ -52,10 +55,19 @@ export class Worker {
       });
       this.loop(`${side} dead letters`, () => this.readDeadLetters(side));
     }
+    this.loop("comparison", async () => {
+      await this.o.comparison.scheduleNightly();
+      if (!(await this.o.comparison.runNext())) await this.pause(this.o.comparisonCheckMs ?? 10_000);
+    });
     this.loop("silence check", async () => {
       await checkSilence(this.o.pool, this.o.config, this.o.businessHours);
       await this.pause(60_000);
     });
+  }
+
+  /** A comparison that is cut off starts again on the next worker. */
+  get isStopping(): boolean {
+    return this.stopped;
   }
 
   /** Finishes the work in hand, then stops. */

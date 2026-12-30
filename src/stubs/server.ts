@@ -25,12 +25,22 @@ app.post<{ Params: Params; Body: Values }>("/edit/:type/:id", async ({ params, b
 });
 /** POST /down {"down":true} simulates an outage. Webhooks stop too. */
 app.post<{ Body: { down: boolean } }>("/down", async ({ body }) => ({ down: (stub.down = body.down) }));
+/** POST /mute {"muted":true} saves edits without sending webhooks, so they get missed. */
+app.post<{ Body: { muted: boolean } }>("/mute", async ({ body }) => ({ muted: (stub.muted = body.muted) }));
 app.get("/health", async () => ({ ok: true }));
 
 app.get<{ Params: Params }>("/records/:type/:id", async ({ params }, reply) => {
   if (stub.down) return reply.code(503).send({ error: "down" });
   return stub.records.get(params.id)?.values ?? reply.code(404).send({ error: "not found" });
 });
+app.get<{ Params: Params; Querystring: { after?: string; limit: string; modifiedSince?: string } }>(
+  "/records/:type", async ({ params, query }, reply) => {
+    if (stub.down) return reply.code(503).send({ error: "down" });
+    return { records: await stub.listRecords(params.type, {
+      after: query.after ?? "", limit: Number(query.limit),
+      modifiedSince: query.modifiedSince ? new Date(query.modifiedSince) : undefined,
+    }) };
+  });
 app.post<{ Params: Params; Body: { writes: RecordWrite[] } }>("/records/:type/batch", async ({ params, body }, reply) => {
   if (stub.down) return reply.code(503).send({ error: "down" });
   return { results: await stub.writeBatch(params.type, body.writes) };

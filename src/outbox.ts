@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { requestCatchUp } from "./comparison.js";
 import type { SyncConfig } from "./config.js";
 import { OutageError, type Connector, type RecordWrite, type WriteResult } from "./connector.js";
 import { inTransaction, type Client, type Pool } from "./db.js";
@@ -50,6 +51,7 @@ interface Claim {
 export class OutboxWriter {
   /** Set while the other system is down, so a backlog does not hammer it. */
   private downUntil: number | null = null;
+  private downSince: Date | null = null;
 
   constructor(
     private readonly pool: Pool,
@@ -72,6 +74,8 @@ export class OutboxWriter {
     }
     if (this.downUntil !== null) {
       this.downUntil = null;
+      // Webhooks may have been lost too while the system was down.
+      await requestCatchUp(this.pool, this.downSince!, this.config.now(), `${this.connector.side} was down`);
       this.config.alert("System is back, sending waiting changes", { side: this.connector.side });
     }
     await this.settle(claim, results);
@@ -126,6 +130,7 @@ export class OutboxWriter {
   private async requestFailed(claim: Claim, error: Error): Promise<void> {
     if (error instanceof OutageError) {
       if (this.downUntil === null) {
+        this.downSince = this.config.now();
         this.config.alert("System is down, changes are waiting", { side: this.connector.side });
       }
       this.downUntil = this.config.now().getTime() + OUTAGE_RETRY_MS;

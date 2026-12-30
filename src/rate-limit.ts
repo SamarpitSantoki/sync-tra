@@ -35,10 +35,16 @@ export class RateLimiter {
   }
 }
 
-export function rateLimited(connector: Connector, limiter: RateLimiter): Connector {
+/** Comparison jobs also have their own small limit, so live edits always have room. */
+export function rateLimited(connector: Connector, limiter: RateLimiter, jobLimiter: RateLimiter): Connector {
   return {
     side: connector.side,
     getRecord: async (type, id) => (await limiter.take(), connector.getRecord(type, id)),
     writeBatch: async (type, writes) => (await limiter.take(), connector.writeBatch(type, writes)),
+    listRecords: async (type, options) => {
+      await jobLimiter.take();
+      await limiter.take();
+      return connector.listRecords(type, options);
+    },
   };
 }

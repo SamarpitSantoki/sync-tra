@@ -10,12 +10,29 @@ export type WriteResult =
   /** `field` is set when the other side says which field it refused. */
   | { recordId: string; ok: false; error: string; field?: string };
 
+export interface ListedRecord {
+  recordId: string;
+  /** Every synced field, with null for empty ones. A field left out is not compared. */
+  values: Record<string, unknown>;
+  deleted: boolean;
+  modifiedAt: Date;
+}
+
+export interface ListOptions {
+  /** Return records after this ID, in plain character order (A before a). */
+  after: string;
+  limit: number;
+  modifiedSince?: Date;
+}
+
 /** How the sync service talks to Salesforce or the portal. */
 export interface Connector {
   readonly side: Side;
   getRecord(type: RecordType, recordId: string): Promise<Record<string, unknown> | null>;
   /** Creates or updates by recordId, so sending the same write twice is safe. */
   writeBatch(type: RecordType, writes: RecordWrite[]): Promise<WriteResult[]>;
+  /** One page of records, deleted ones included. An empty page means the end. */
+  listRecords(type: RecordType, options: ListOptions): Promise<ListedRecord[]>;
 }
 
 /** The whole system is unreachable. Does not count as a failed attempt. */
