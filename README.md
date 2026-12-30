@@ -10,6 +10,25 @@ webhooks -> receiver -> SQS (one queue per side) -> worker -> Postgres -> worker
 Salesforce and the portal are stubs for now. Not built yet: the real connectors, the
 first load of existing data, and archiving old history.
 
+
+## See it work
+
+```
+npm install
+npm run demo
+```
+
+Needs Node 22 and Docker. Starts the whole stack next to your normal one, with its own ports and data, then opens
+http://localhost:4400. Pick a case and watch the queues, the engine and both systems:
+
+- the same event twice
+- an older event after a newer one
+- our own change coming back from Salesforce
+- a restart while Salesforce is down, with calls waiting
+
+The cap is 1 call a second so the wait is visible. `DEMO_CAP=5 npm run demo` sets another one.
+Ctrl+C stops the demo and deletes its data.
+
 ## Run it
 
 Needs Docker, and Node 22 for the tests.

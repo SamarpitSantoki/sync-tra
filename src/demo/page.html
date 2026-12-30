@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sync engine bench</title>
+<style>
+:root {
+  --bench: #e4ebec; --sheet: #f8fbfb; --ink: #14313a; --soft: #4d6870; --line: #b4c5c9;
+  --sf: #1c63b7; --sf-tint: #d3e3f6; --pt: #a34a00; --pt-tint: #fbdcbc; --good: #1d6b4c; --bad: #ad2b2b;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bench); color: var(--ink); font: 16px/1.45 "Avenir Next", Avenir, "Segoe UI Variable Text", "Segoe UI", "Noto Sans", sans-serif; }
+main { max-width: 1360px; margin: 0 auto; padding: 24px 28px 40px; }
+h1 { font-size: 22px; line-height: 1.2; margin: 0; font-weight: 700; }
+h2 { font-size: 16px; margin: 0 0 10px; font-weight: 700; }
+p { margin: 0; }
+header { display: flex; flex-wrap: wrap; gap: 6px 24px; align-items: baseline; justify-content: space-between; margin-bottom: 18px; }
+header p { color: var(--soft); }
+[data-of=salesforce] { --c: var(--sf); --t: var(--sf-tint); }
+[data-of=portal] { --c: var(--pt); --t: var(--pt-tint); }
+
+.cases { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 22px; }
+.cases button { font: inherit; color: inherit; text-align: left; background: transparent; border: 2px solid var(--line); border-radius: 10px; padding: 12px 14px; cursor: pointer; display: flex; flex-direction: column; justify-content: flex-start; }
+.cases b { display: block; line-height: 1.25; margin-bottom: 4px; }
+.cases span { font-size: 14px; color: var(--soft); }
+.cases i { font-style: normal; font-size: 14px; font-weight: 700; margin-top: auto; padding-top: 8px; }
+.cases button:hover:not(:disabled) { border-color: var(--ink); }
+.cases button:disabled { cursor: default; }
+.cases button[aria-current=true] { background: var(--ink); border-color: var(--ink); color: #fff; }
+.cases button[aria-current=true] span { color: #c9d9dd; }
+.cases .passed { color: var(--good); } .cases .failed { color: var(--bad); }
+.cases [aria-current=true] i { color: #fff; }
+:focus-visible { outline: 3px solid var(--sf); outline-offset: 2px; }
+
+.board { display: grid; grid-template-columns: 190px 1fr 270px 1fr 190px; grid-template-rows: 1fr 1fr; gap: 14px 0; min-height: 330px; }
+.system { grid-row: span 2; background: var(--t); border: 2px solid var(--c); border-radius: 12px; padding: 14px; }
+.system h2 { color: var(--c); margin: 0; }
+.system > p { font-size: 14px; margin-bottom: 12px; }
+.system.down { background: repeating-linear-gradient(135deg, #f3dcdc 0 10px, #f8ebeb 10px 20px); border-color: var(--bad); }
+.system.down > p, .system.down h2 { color: var(--bad); font-weight: 700; }
+.system dl { margin: 0; }
+.system dt { font-size: 14px; } .system dd { margin: 0 0 8px; font-weight: 700; font-size: 18px; line-height: 1.2; }
+.system.many dd { font-size: 16px; margin-bottom: 6px; }
+.engine { grid-column: 3; grid-row: 1 / span 2; background: var(--ink); color: #fff; border-radius: 12px; padding: 14px 16px; }
+.engine.off { background: transparent; color: var(--soft); border: 2px dashed var(--soft); }
+.engine > p { font-size: 14px; opacity: .85; margin-bottom: 12px; }
+.engine h2 { margin: 0; }
+.engine ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; }
+.engine li { display: grid; grid-template-columns: auto 1fr; gap: 8px; align-items: center; font-size: 14px; line-height: 1.25; }
+.lane { padding: 10px 26px 10px 12px; display: flex; flex-direction: column; min-width: 0; position: relative; }
+.lane::before { content: ""; position: absolute; inset: 0 3px; background: var(--sheet); clip-path: polygon(0 0, calc(100% - 18px) 0, 100% 50%, calc(100% - 18px) 100%, 0 100%); }
+.lane.left { padding: 10px 12px 10px 28px; } .lane.left::before { transform: scaleX(-1); }
+.lane > * { position: relative; }
+.lane h2 { font-size: 14px; margin: 0; } .lane p { font-size: 14px; color: var(--soft); min-height: 20px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-content: flex-start; flex: 1; }
+.lane:not(.left) .chips { justify-content: flex-end; }
+.chip { background: var(--c); color: #fff; border-radius: 6px; padding: 5px 9px; font-size: 14px; font-weight: 700; line-height: 1.2; }
+.lane .chip { font-size: 16px; padding: 6px 11px; }
+.chip small { display: block; font-size: 12px; font-weight: 400; }
+.chip.wait { background: var(--t); color: var(--ink); box-shadow: inset 0 0 0 2px var(--c); }
+.lane .chip { animation: arrive .35s ease-out; }
+.lane .chip.gone { transition: transform .4s ease-in, opacity .4s; transform: translateX(40px); opacity: 0; }
+.lane.left .chip { animation-name: arrive-left; } .lane.left .chip.gone { transform: translateX(-40px); }
+@keyframes arrive { from { transform: translateX(-40px); opacity: 0; } }
+@keyframes arrive-left { from { transform: translateX(40px); opacity: 0; } }
+
+.key { display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: 14px; color: var(--soft); margin: 10px 0 20px; }
+.key b { display: inline-block; width: 14px; height: 14px; border-radius: 4px; background: var(--c); vertical-align: -2px; margin-right: 6px; }
+.below { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 40px; }
+.steps { margin: 0; padding-left: 22px; } .steps li { margin-bottom: 7px; color: var(--soft); }
+.running .steps li:last-child, .steps li:only-child { color: var(--ink); font-weight: 700; }
+.checks { list-style: none; margin: 0; padding: 0; }
+.checks li { display: grid; grid-template-columns: 26px 1fr; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.checks svg { width: 18px; height: 18px; margin-top: 3px; }
+.checks small { display: block; font-size: 14px; color: var(--soft); }
+.empty { color: var(--soft); max-width: 60ch; }
+.error { color: var(--bad); font-weight: 700; margin-top: 10px; }
+.calls { margin-bottom: 26px; }
+.now { font-size: 20px; line-height: 1.3; font-weight: 700; min-height: 26px; margin-bottom: 14px; }
+.calls svg { width: 100%; height: 60px; display: block; background: var(--sheet); border-radius: 10px; }
+.calls p { font-size: 14px; color: var(--soft); margin-top: 6px; }
+@media (max-width: 1000px) {
+  main { padding: 18px 16px 32px; }
+  .cases { grid-template-columns: 1fr 1fr; } .below { grid-template-columns: 1fr; }
+  .board { display: flex; flex-direction: column; } .lane { min-height: 96px; }
+}
+@media (max-width: 520px) { .cases { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { .lane .chip, .lane .chip.gone { animation: none; transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Sync engine bench</h1><p id="about">Connecting to the stack</p></header>
+  <nav class="cases" id="cases" aria-label="Cases"></nav>
+  <p class="now" id="now" aria-live="polite"></p>
+  <section class="board" aria-label="Live state of the stack">
+    <div class="system" data-of="salesforce" id="salesforce"><h2>Salesforce</h2><p></p><dl></dl></div>
+    <div class="lane" id="queue-salesforce"><h2>Queue from Salesforce</h2><p></p><div class="chips"></div></div>
+    <div class="engine" id="engine"><h2>Sync engine</h2><p></p><ol></ol></div>
+    <div class="lane left" id="queue-portal"><h2>Queue from the portal</h2><p></p><div class="chips"></div></div>
+    <div class="system" data-of="portal" id="portal"><h2>Portal</h2><p></p><dl></dl></div>
+    <div class="lane left" id="outbox-salesforce"><h2>Waiting to go to Salesforce</h2><p></p><div class="chips"></div></div>
+    <div class="lane" id="outbox-portal"><h2>Waiting to go to the portal</h2><p></p><div class="chips"></div></div>
+  </section>
+  <p class="key"><span data-of="salesforce"><b></b>Edited by sales, in Salesforce</span><span data-of="portal"><b></b>Edited by finance, in the portal</span><span>A message keeps the colour of the side that made the edit.</span></p>
+  <section class="calls"><h2>Calls to Salesforce, last 40 seconds</h2><svg id="calls" role="img" aria-label="Calls to Salesforce over time"></svg><p id="calls-text"></p></section>
+  <section class="below" id="below">
+    <div><h2>Steps</h2><p class="empty" id="no-steps">Each step appears here as it happens.</p><ol class="steps" id="steps"></ol></div>
+    <div><h2>Result</h2><p class="empty" id="no-checks">Checks appear here, read from the stack itself.</p><ul class="checks" id="checks"></ul><p class="error" id="error" role="alert"></p></div>
+  </section>
+</main>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const el = (tag, text, props = {}) => Object.assign(document.createElement(tag), { textContent: text ?? "" }, props);
+const other = (side) => (side === "salesforce" ? "portal" : "salesforce");
+const NAMES = ["Asha Rao", "Vikram Shah", "Meera Iyer", "Kabir Das", "Nisha Jain"];
+const SAYS = {
+  applied: "newest edit, sent on", stale: "older edit, ignored", echo: "our own write, ends here",
+  unchanged: "no change, nothing to send", loop_stopped: "keeps changing, stopped", held: "unknown value, held",
+};
+const results = {};
+let info, runKey, shown = {}, delivered = {}, dropped = [];
+
+info = await (await fetch("/info")).json();
+$("about").textContent = `Salesforce cap: ${info.cap} ${info.cap === 1 ? "call" : "calls"} a second. The queues are slowed by ${info.queueDelay} seconds so you can follow along.`;
+for (const c of info.cases) {
+  const button = el("button", "", { type: "button", id: `case-${c.id}` });
+  button.append(el("b", c.title), el("span", c.summary), el("i", "Run this case"));
+  button.onclick = async () => {
+    const response = await fetch(`/run/${c.id}`, { method: "POST" });
+    if (!response.ok) $("error").textContent = (await response.json()).error;
+  };
+  $("cases").append(button);
+}
+
+/** Adds and removes chips by key, so each one moves in and out once. */
+function chips(id, items) {
+  const box = $(id).querySelector(".chips");
+  const old = (shown[id] ??= new Map());
+  const keys = new Set(items.map((i) => i.key));
+  for (const [key, chip] of old) if (!keys.has(key)) {
+    chip.classList.add("gone");
+    setTimeout(() => chip.remove(), 400);
+    old.delete(key);
+  }
+  for (const item of items) {
+    let chip = old.get(item.key);
+    if (!chip) { chip = el("div"); old.set(item.key, chip); box.append(chip); }
+    chip.className = `chip ${item.waiting ? "wait" : ""}`;
+    chip.dataset.of = item.of;
+    const text = `${item.text}\n${item.note}`;
+    if (chip.dataset.text !== text) { chip.dataset.text = text; chip.replaceChildren(item.text, el("small", item.note)); }
+  }
+}
+const setList = (node, key, make) => { if (node.dataset.key !== key) { node.dataset.key = key; node.replaceChildren(...make()); } };
+
+function render({ now, run, stack }) {
+  const running = run?.status === "running";
+  const key = run ? `${run.caseId}${run.startedAt}` : "";
+  if (key !== runKey) { runKey = key; delivered = {}; dropped = []; }
+  if (run) results[run.caseId] = run.status;
+  $("below").classList.toggle("running", running);
+  for (const c of info.cases) {
+    const button = $(`case-${c.id}`), status = results[c.id], label = button.querySelector("i");
+    button.disabled = running;
+    button.setAttribute("aria-current", String(run?.caseId === c.id));
+    label.className = status ?? "";
+    label.textContent = status === "running" ? "Running" : status === "passed" ? "Passed. Run again" : status === "failed" ? "Failed. Run again" : "Run this case";
+  }
+  const good = run?.checks.filter((c) => c.ok).length, all = run?.checks.length;
+  const nowText = !run ? "Pick a case. It runs on the real stack with new contacts, in under a minute."
+    : running ? run.steps.at(-1)?.text ?? "Starting" : run.status === "passed" ? `Passed. All ${all} checks are right.`
+    : run.error ? "The case could not finish. See the result below." : `Failed. ${good} of ${all} checks are right.`;
+  if ($("now").textContent !== nowText) $("now").textContent = nowText;
+  $("no-steps").hidden = Boolean(run); $("no-checks").hidden = Boolean(run?.checks.length || run?.error);
+  setList($("steps"), `${key}${run?.steps.length}`, () => (run?.steps ?? []).map((s) => el("li", s.text)));
+  setList($("checks"), `${key}${run?.checks.length}`, () => (run?.checks ?? []).map((c) => {
+    const li = el("li"), text = el("div", c.text);
+    li.innerHTML = `<svg viewBox="0 0 18 18" fill="none" stroke-width="2.6" stroke-linecap="round" role="img" aria-label="${c.ok ? "Passed" : "Failed"}" stroke="var(--${c.ok ? "good" : "bad"})"><path d="${c.ok ? "M3 9.5l4 4 8-9" : "M4 4l10 10M14 4L4 14"}"/></svg>`;
+    text.append(el("small", c.detail)); li.append(text);
+    return li;
+  }));
+  $("error").textContent = run?.error ?? "";
+  if (!stack) return;
+
+  const ids = run?.ids ?? [], ready = Boolean(run?.readyAt);
+  const name = (id) => NAMES[ids.indexOf(id)]?.split(" ")[0] ?? "";
+  const cities = stack.decisions.filter((d) => d.field === "city" && d.newValue !== null);
+  for (const side of ["salesforce", "portal"]) {
+    const system = stack.systems[side], box = $(side);
+    box.classList.toggle("down", system.down);
+    box.classList.toggle("many", ids.length > 1);
+    box.querySelector("p").textContent = system.down ? "Down right now" : side === "salesforce" ? "Used by sales" : "Used by finance";
+    const list = ids.filter((id) => system.records[id]);
+    setList(box.querySelector("dl"), JSON.stringify(list.map((id) => [id, system.records[id].city])), () =>
+      list.flatMap((id) => [el("dt", NAMES[ids.indexOf(id)]), el("dd", system.records[id].city ?? "No city yet")]));
+
+    const queue = stack.queues[side];
+    chips(`queue-${side}`, queue.map((m) => ({
+      key: m.id, of: m.fromSync ? other(side) : side, text: String(m.changes.city ?? "New contact"),
+      note: ids.length > 1 ? name(m.recordId) : `event ${m.eventId.slice(-4)}`,
+    })));
+    $(`queue-${side}`).querySelector("p").textContent = queue.length ? `${queue.length} ${queue.length === 1 ? "message" : "messages"}` : "Empty";
+    for (const m of queue) (delivered[m.eventId] ??= new Set()).add(m.id);
+    for (const [eventId, seen] of Object.entries(delivered)) {
+      const left = queue.filter((m) => m.eventId === eventId).length;
+      const mine = stack.events.some((e) => e.eventId === eventId && e.source === side);
+      if (mine && seen.size > 1 && !left && !dropped.some((d) => d.eventId === eventId)) {
+        dropped.push({ eventId, of: side, after: Math.max(0, ...cities.filter((d) => d.eventId === eventId).map((d) => Number(d.id))) });
+      }
+    }
+
+    const pending = stack.outbox.filter((o) => o.side === side);
+    chips(`outbox-${side}`, pending.map((o) => {
+      const last = cities.findLast((d) => d.recordId === o.recordId && d.outcome === "applied");
+      return {
+        key: o.recordId, of: last?.source ?? other(side), waiting: !o.sending, text: String(last?.newValue ?? "New contact"),
+        note: o.sending ? "being sent" : ids.length > 1 ? name(o.recordId) : "waiting",
+      };
+    }));
+    const catching = stack.outages.includes(side);
+    $(`outbox-${side}`).querySelector("p").textContent = !pending.length ? "Empty"
+      : `${pending.length} saved in Postgres${system.down ? ", paused" : catching ? ", checking what changed first" : ""}`;
+  }
+
+  const service = run?.service ?? "running";
+  $("engine").classList.toggle("off", service !== "running");
+  $("engine").querySelector("p").textContent = service === "stopped" ? "Killed. Nothing is running." : service === "starting" ? "Starting again" : "Decides which edit wins";
+  const log = [
+    ...cities.map((d) => ({ at: Number(d.id), of: d.outcome === "echo" ? other(d.source) : d.source, text: d.newValue, says: SAYS[d.outcome] ?? d.outcome })),
+    ...dropped.map((d) => ({ at: d.after + .5, of: d.of, text: cities.find((c) => c.eventId === d.eventId)?.newValue ?? "Repeat", says: "same event ID, dropped" })),
+  ].sort((a, b) => a.at - b.at).slice(-6);
+  setList($("engine").querySelector("ol"), key + JSON.stringify(log), () => log.map((d) => {
+    const li = el("li"), chip = el("span", d.text, { className: "chip" });
+    li.dataset.of = d.of; li.append(chip, el("span", d.says));
+    return li;
+  }));
+
+  drawCalls(stack.systems.salesforce.calls, now);
+}
+
+function drawCalls(calls, now) {
+  const W = 1200, SPAN = 40_000, x = (at) => W - ((now - at) / SPAN) * W;
+  const svg = $("calls");
+  svg.setAttribute("viewBox", `0 0 ${W} 76`);
+  svg.setAttribute("preserveAspectRatio", "none");
+  let out = "";
+  for (let t = Math.ceil((now - SPAN) / 1000) * 1000; t <= now; t += 1000) out += `<path d="M${x(t)} 0V76" stroke="var(--line)" stroke-width="1" opacity=".6"/>`;
+  const recent = calls.filter((c) => c.at > now - SPAN);
+  for (const c of recent) {
+    const color = c.status >= 400 ? "var(--bad)" : c.kind === "write" ? "var(--pt)" : "var(--soft)";
+    const top = c.kind === "write" ? 14 : 34;
+    out += `<path d="M${x(c.at)} ${top}V62" stroke="${color}" stroke-width="${c.kind === "write" ? 9 : 5}"/>`;
+  }
+  svg.innerHTML = out;
+  const count = (test) => recent.filter(test).length;
+  const times = recent.map((c) => c.at);
+  const busiest = Math.max(0, ...times.map((a) => times.filter((t) => t >= a && t < a + 1000).length));
+  $("calls-text").textContent = recent.length
+    ? `${count((c) => c.kind === "write" && c.status < 400)} saved a change (tall), ${count((c) => c.kind === "read" && c.status < 400)} only read (short), ${count((c) => c.status >= 400)} failed (red). Busiest second: ${busiest}. Cap: ${info.cap}. Each line is one second.`
+    : `None. Each line is one second, and the cap is ${info.cap} a second.`;
+}
+
+const source = new EventSource("/events");
+source.onmessage = (event) => { render(JSON.parse(event.data)); };
+source.onerror = () => { $("error").textContent = "Lost the connection to the bench. Check that npm run demo is still running."; };
+</script>
+</body>
+</html>

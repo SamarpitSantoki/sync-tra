@@ -1,0 +1,23 @@
+# Used by "npm run demo", together with docker-compose.yml. Runs next to the normal stack,
+# with its own ports and data. Everything is slowed down so you can follow it.
+services:
+  postgres:
+    ports: !override ["127.0.0.1:15432:5432"]
+  redis:
+    ports: !reset []
+  localstack:
+    ports: !override ["127.0.0.1:14566:4566"]
+  receiver:
+    ports: !reset []
+  worker:
+    environment:
+      SALESFORCE_REQUESTS_PER_SECOND: ${DEMO_CAP:-1}
+      SALESFORCE_BATCH_SIZE: 1
+      SALESFORCE_SEND_WAIT_MS: 1500
+      OUTAGE_CHECK_SECONDS: 2
+  salesforce-stub:
+    environment:
+      RATE_LIMIT: ${DEMO_CAP:-1}
+    ports: !override ["127.0.0.1:14001:4000"]
+  portal-stub:
+    ports: !override ["127.0.0.1:14002:4000"]

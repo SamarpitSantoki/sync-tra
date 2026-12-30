@@ -38,8 +38,8 @@ export class Queue {
     await this.sqs.send(new GetQueueAttributesCommand({ QueueUrl: this.url, AttributeNames: ["QueueArn"] }));
   }
 
-  /** Resolves only when every event is safely on the queue. */
-  async send(events: ChangeEvent[], delaySeconds = 0): Promise<void> {
+  /** Resolves only when every event is safely on the queue. Without a delay, the queue's own setting applies. */
+  async send(events: ChangeEvent[], delaySeconds?: number): Promise<void> {
     for (let i = 0; i < events.length; i += 10) {
       const { Failed } = await this.sqs.send(new SendMessageBatchCommand({
         QueueUrl: this.url,

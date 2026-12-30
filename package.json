@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "start": "node --import tsx src/main.ts",
     "review": "tsx src/review-cli.ts",
-    "compare": "tsx src/compare-cli.ts"
+    "compare": "tsx src/compare-cli.ts",
+    "demo": "tsx src/demo/bench.ts"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "^3.1199.0",
