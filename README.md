@@ -7,8 +7,8 @@ edit the same field, the latest edit wins.
 webhooks -> receiver -> SQS (one queue per side) -> worker -> Postgres -> worker -> other side
 ```
 
-Salesforce and the portal are stubs for now. Not built yet: the real connectors, the
-first load of existing data, and archiving old history.
+Salesforce and the portal are stubs for now. Not built yet: the real connectors, and the
+first load of existing data.
 
 
 ## See it work
@@ -112,7 +112,7 @@ Secrets are comma separated, so a new one can be added before the old one is rem
 - `SALESFORCE_REQUESTS_PER_SECOND` (85) is never exceeded in any one-second stretch, across
   all workers. After an outage or a "too fast" reply we slow down and climb back in a minute.
 - After an outage, nothing is sent until a catch-up has read what changed on that side.
-- Events and confirmed writes are deleted after 90 days. `change_log` is kept.
+- Events and confirmed writes are deleted after 90 days, and `change_log` after 12 months.
 - Redis only saves work. Everything stays correct without it.
 - Connectors must time out well within 60 seconds, when a record's lock expires.
 - Give workers up to 60 seconds to stop. Killing one early delays its events by a minute.

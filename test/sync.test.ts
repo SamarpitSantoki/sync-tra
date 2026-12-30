@@ -286,8 +286,10 @@ describe("failures", () => {
     expect(alerts).toHaveLength(2);
   });
 
-  it("does not replace an edit we missed during an outage with an older waiting change", async () => {
+  it.each([0, 366])("does not replace an edit we missed during an outage, on a record untouched for %i days", async (days) => {
     await createContact();
+    wait(days * 24 * 3600);
+    await cleanUp(pool, now());
     stubs.salesforce.down = true;
     stubs.portal.edit("contact", CONTACT, { city: "Noida", phone: "+933" });
     await receive("portal");
@@ -349,6 +351,8 @@ describe("failures", () => {
     expect(await count()).toEqual(before);
     await cleanUp(pool, new Date(time + 91 * 24 * 3600_000));
     expect(await count()).toEqual({ events: 0, writes: 1, history: true }); // One write was never confirmed.
+    await cleanUp(pool, new Date(time + 366 * 24 * 3600_000));
+    expect(await count()).toEqual({ events: 0, writes: 1, history: false });
   });
 
   it("sends again if a writer crashed in the middle of a request", async () => {

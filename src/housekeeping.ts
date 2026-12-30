@@ -4,7 +4,9 @@ import type { Side } from "./fields.js";
 
 const WAITING_ALERT_MS = 5 * 60_000;
 const REPEAT_ALERT_MS = 60 * 60_000;
-const KEEP_MS = 90 * 24 * 60 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+const KEEP_DAYS = 90;
+const KEEP_HISTORY_DAYS = 365;
 const DELETE_BATCH = 5_000;
 
 /** Alerts when changes have waited over 5 minutes, at most once an hour per side. */
@@ -27,15 +29,16 @@ export async function checkWaiting(pool: Pool, { now, alert }: Pick<SyncConfig, 
 
 /**
  * Deletes events, confirmed writes and comparison reports after 90 days, in small batches.
- * change_log is the history of who changed what, so it is kept.
+ * change_log is the history of who changed what, and is deleted after 12 months.
  */
 export async function cleanUp(pool: Pool, now: Date, isStopping = () => false): Promise<void> {
-  const before = new Date(now.getTime() - KEEP_MS);
-  for (const [table, where] of [
-    ["inbound_event", "received_at < $1"],
-    ["sent_write", "sent_at < $1 AND result = 'saved'"],
-    ["comparison_run", "finished_at < $1"],
-  ]) {
+  for (const [table, where, days] of [
+    ["inbound_event", "received_at < $1", KEEP_DAYS],
+    ["sent_write", "sent_at < $1 AND result = 'saved'", KEEP_DAYS],
+    ["comparison_run", "finished_at < $1", KEEP_DAYS],
+    ["change_log", "created_at < $1", KEEP_HISTORY_DAYS],
+  ] as const) {
+    const before = new Date(now.getTime() - days * DAY_MS);
     for (;;) {
       if (isStopping()) return;
       const { rowCount } = await pool.query(

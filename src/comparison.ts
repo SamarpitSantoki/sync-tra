@@ -254,7 +254,12 @@ export class Comparison {
            WHERE source = $1 AND record_id = ANY ($2)
            UNION ALL
            SELECT record_id, field, values -> field, sent_at FROM sent_write, jsonb_object_keys(values) AS field
-           WHERE side = $1 AND record_id = ANY ($2) AND result = 'saved') AS known
+           WHERE side = $1 AND record_id = ANY ($2) AND result = 'saved'
+           UNION ALL
+           -- Older history is deleted. Then it is the value our first change since replaced.
+           (SELECT DISTINCT ON (record_id, field) record_id, field, old_value, '-infinity'::timestamptz FROM change_log
+            WHERE source <> $1 AND outcome = 'applied' AND record_id = ANY ($2) ORDER BY record_id, field, id)
+         ) AS known
          ORDER BY record_id, field, at DESC`, [side, ids]),
     ]);
     const outboxById = new Map(outbox.rows.map((r) => [r.record_id, r]));
